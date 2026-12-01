@@ -28,8 +28,9 @@ export interface Step extends PlanStep {
   end?: number;
   /** Su subtarea en Redmine, cuando ya se soltó. */
   subtaskId?: number;
-  /** Por qué no se pudo crear o mover su subtarea (se reintenta). */
+  /** Por qué no se pudo crear o mover su subtarea, y cuándo falló (se reintenta pasado un rato). */
   error?: string;
+  errorAt?: number;
   /** Fechas (inicio|fin) que ya tiene su subtarea en Redmine: si la agenda la recorre, se ponen al día. */
   datesSig?: string;
   /** Ya pasó a «En curso» / a su estado final en Redmine. */

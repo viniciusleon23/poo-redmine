@@ -175,6 +175,8 @@ const stepDoneStatus = process.env.REDMINE_STEP_DONE_STATUS ?? HANDOFF_STATUS;
  */
 const stepStatuses = (process.env.REDMINE_SUBTASK_ESTADOS ?? "0") === "1";
 const STEP_START_NOTE = "Empieza su bloque en la agenda.";
+/** Cuánto se espera para reintentar un movimiento de subtarea que Redmine rechazó o no contestó. */
+const STEP_RETRY_MS = 15 * 60_000;
 const STEP_DONE_NOTE = "Entregada; terminó su bloque en la agenda.";
 /** Motivo del paso a «En curso» en una petición que abrió la propia cuenta (sin saludo: no se le escribe a uno mismo). */
 const SELF_START_NOTE = "Plan aprobado; en curso según la agenda.";
@@ -709,23 +711,33 @@ async function stepSubtasks(issueId: string, linked: Linked) {
         log(`#${issueId}: subtarea #${step.subtaskId} recorrida en Redmine → ${startDay}`);
       }
       // Los estados de una subtarea propia solo se mueven si el propietario lo pidió (llevan una línea de motivo).
-      if (!stepStatuses) continue;
-      if (!step.startedNoted && step.start <= now) {
+      // Tras un fallo se espera un rato antes de reintentar: no se da por hecho lo que Redmine no guardó.
+      if (!stepStatuses || (step.errorAt !== undefined && now - step.errorAt < STEP_RETRY_MS)) continue;
+      const entregada = step.doneAt !== undefined && step.end <= now;
+      // Si ya terminó y está entregada, pasa directo a su estado final: un solo movimiento, una sola línea.
+      if (!step.startedNoted && step.start <= now && !entregada) {
+        await moveStep(step, START_STATUS, STEP_START_NOTE, { estimated_hours: step.minutes / 60, start_date: startDay, due_date: dueDay });
         step.startedNoted = true;
         changed = true;
-        await moveStep(step, START_STATUS, STEP_START_NOTE, { estimated_hours: step.minutes / 60, start_date: startDay, due_date: dueDay });
         log(`#${issueId}: subtarea #${step.subtaskId} (${step.n}/${linked.steps.length}) → «${START_STATUS}»`);
       }
-      if (!step.doneNoted && step.startedNoted && step.doneAt !== undefined && step.end <= now) {
+      if (!step.doneNoted && entregada) {
+        await moveStep(step, stepDoneStatus, STEP_DONE_NOTE, { estimated_hours: step.minutes / 60, start_date: startDay, due_date: dueDay });
+        step.startedNoted = true;
         step.doneNoted = true;
         changed = true;
-        await moveStep(step, stepDoneStatus, STEP_DONE_NOTE);
         log(`#${issueId}: subtarea #${step.subtaskId} (${step.n}/${linked.steps.length}) → «${stepDoneStatus}»`);
+      }
+      if (step.error !== undefined || step.errorAt !== undefined) {
+        step.error = undefined;
+        step.errorAt = undefined;
+        changed = true;
       }
     } catch (err) {
       const why = errorText(err);
-      if (step.error !== why) log(`#${issueId}: subtarea ${step.n} (${step.subtaskId ? `#${step.subtaskId}` : "sin crear"}): ${why}`);
+      if (step.error !== why) log(`#${issueId}: subtarea ${step.n} (${step.subtaskId ? `#${step.subtaskId}` : "sin crear"}): ${why}; se reintenta en ${STEP_RETRY_MS / 60_000} min`);
       step.error = why;
+      step.errorAt = now;
       changed = true;
     }
   }
