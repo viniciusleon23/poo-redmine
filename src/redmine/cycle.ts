@@ -9,7 +9,9 @@
  *  - PLAN → espera al propietario; en cuanto lo aprueba (en la Agenda o escribiéndolo) se aparta
  *    el tiempo en la agenda y la petición pasa a «En curso».
  *  - APROBADO → el agente espera su bloque; cuando empieza, el vigilante le manda el arranque
- *    (ya con el modelo de trabajo) y ejecuta.
+ *    (ya con el modelo de trabajo) y ejecuta. Con subtareas, el arranque es **por subtarea**:
+ *    cada una empieza cuando empieza su bloque.
+ *  - PASO → terminó la subtarea que le tocaba; espera el bloque de la siguiente.
  *  - CIERRE → el cierre está entregado y decide el propietario: Finalizar (publicar ya), A su
  *    hora, Rechazar o Esperar.
  *  - PROGRAMADO → el propietario eligió «A su hora»: al terminar el bloque el vigilante pide la
@@ -46,6 +48,8 @@ import {
   reviewPrompt,
 } from "./flow.ts";
 import { storyOf } from "../agenda/story.ts";
+import { orderFromText, parseSteps } from "./steps.ts";
+import type { KnownPerson, PlanStep, QueueOrder, Step } from "./steps.ts";
 
 export type Approved = { hash: string; notes: string; attachments: string[]; at: number; capture?: string; /** Lo editó el propietario en la Agenda: es su texto, no pasa por el supervisor. */ edited?: boolean };
 /** Lo que el propietario decide desde la Agenda (botones), sin pasar por el chat. */
@@ -136,6 +140,31 @@ export type Linked = {
   storyAt?: number;
   /** Carpeta de trabajo de la conversación (ahí deja el agente el README para el frontal). */
   directory?: string;
+  /**
+   * Subtarea propia de otra petición que llevamos (su número): no es una asignación nueva. No se
+   * le deja acuse ni se le abre conversación; avanza con el plan de su tarea original.
+   */
+  stepOf?: number;
+  /** Conversación que se le abrió por error antes del 30/11 (queda solo de referencia). */
+  orphanTaskId?: string;
+  /** Subtareas que propone el último plan presentado. `[]`: el plan dice «ninguna». Sin dato: no trae el bloque. */
+  planSteps?: PlanStep[];
+  /** Subtareas del plan ya agendado, con su bloque y su subtarea de Redmine. */
+  steps?: Step[];
+  /** Plan (`planAt`) del que salieron `steps`. */
+  stepsPlan?: number;
+  /** Última subtarea cuyo arranque ya se mandó al agente. */
+  kickedStep?: number;
+  /** Dónde pidió el propietario que entre en la cola al aprobar (gana a lo que propone el plan). */
+  order?: QueueOrder;
+  /** Qué se recorrió o no se pudo recorrer al agendar, para decírselo en la Agenda. */
+  queueNotes?: string[];
+  /** Abierta por una mención en una petición que no es nuestra: se atiende aunque esté asignada a otra persona. */
+  mention?: boolean;
+  /** Fecha fin y tiempo estimado ya puestos en Redmine (para no repetirlos en cada sondeo). */
+  datesSig?: string;
+  /** Plan (`planAt`) al que ya se le pidió presentarse con sus subtareas (una vez por plan). */
+  formatAsked?: number;
 };
 
 export type Part = { kind: string; text?: string; tool?: string; status?: string; output?: string };
@@ -165,6 +194,12 @@ export interface CycleDeps {
   kickoff?(issueId: string, linked: Linked): Promise<string>;
   /** Hora planificada de fin y hora actual, en texto, si el trabajo quedó listo antes de tiempo. */
   closeTiming?(issueId: string): CloseTiming;
+  /** Personas con las que puede haber junta (para leer las subtareas del plan). */
+  people?: readonly KnownPerson[];
+  /** Subtarea cuyo bloque ya empezó y cuyo arranque falta (su número), si la hay. */
+  stepDue?(issueId: string, linked: Linked): number | undefined;
+  /** El arranque de esa subtarea para el agente. */
+  stepKickoff?(issueId: string, linked: Linked, step: number): Promise<string>;
   save(): void;
   log(line: string): void;
   now(): number;
@@ -213,6 +248,26 @@ export function planDecision(snap: Snapshot, since: number): "APROBAR" | "AJUSTA
   }
   return latest?.decision;
 }
+
+/** Dónde dijo el propietario que entre el plan presentado en `since`, al aprobarlo escribiendo («sí, antes de la 39137»). */
+export function approvalOrder(snap: Snapshot, since: number): QueueOrder | undefined {
+  let latest: { at: number; order: QueueOrder | undefined } | undefined;
+  for (const m of snap.messages) {
+    if (m.role !== "user" || m.createdAt <= since) continue;
+    const text = textOf(m);
+    if (isWatcherText(text) || planDecisionFromText(text) !== "APROBAR") continue;
+    if (!latest || m.createdAt >= latest.at) latest = { at: m.createdAt, order: orderFromText(text) };
+  }
+  return latest?.order;
+}
+
+/** Marcas desde las que el agente espera el arranque de su bloque (o de su siguiente subtarea). */
+const WAITS_KICK: ReadonlySet<StageMark | undefined> = new Set<StageMark | undefined>(["APROBADO", "PLAN", "PASO", undefined]);
+/**
+ * Con subtareas el trabajo dura días: un comentario de Redmine atendido a media semana (no pedía
+ * nada, o su respuesta ya se publicó) no detiene las que faltan.
+ */
+const WAITS_STEP: ReadonlySet<StageMark | undefined> = new Set<StageMark | undefined>([...WAITS_KICK, "SIN RESPUESTA", "CERRADO"]);
 
 /** Nuevo ciclo tras un mensaje del propietario o un comentario de Redmine: rondas en cero. */
 export function resetCycle(linked: Linked) {
@@ -291,10 +346,14 @@ export function createCycle(deps: CycleDeps) {
     const inAgenda = linked.decision?.kind === "plan" && linked.decision.value === "APROBAR" && linked.decision.at >= planAt;
     if (!implied && !inAgenda && linked.planApproved !== planAt && (!snap || planDecision(snap, planAt) !== "APROBAR")) return;
     linked.planApproved = planAt;
+    // Si al aprobar dijo dónde va («antes de la 39137», «al final»), eso gana a lo que propone el plan.
+    const said = snap && !inAgenda ? approvalOrder(snap, planAt) : undefined;
+    if (said) linked.order = said;
     try {
       const summary = await deps.schedule!(issueId, linked);
       linked.scheduled = { planAt, at: deps.now(), summary };
       linked.scheduleRetry = undefined;
+      linked.order = undefined;
       log(`#${issueId}: plan aprobado → ${summary}`);
     } catch (err) {
       if (!linked.scheduleRetry) log(`#${issueId}: plan aprobado pero no pude agendarlo (${errorText(err)}); reintento en cada sondeo`);
@@ -302,18 +361,40 @@ export function createCycle(deps: CycleDeps) {
     }
   }
 
-  /** ¿Ya llegó el bloque de un plan aprobado cuyo arranque no se ha mandado? */
-  const kickReady = (issueId: string, linked: Linked) =>
-    Boolean(
-      deps.kickoff &&
-        linked.scheduled &&
-        linked.planApproved === linked.scheduled.planAt &&
-        linked.kickedPlan !== linked.scheduled.planAt &&
-        !linked.review &&
-        !linked.pending &&
-        (linked.lastMark === "APROBADO" || linked.lastMark === "PLAN" || linked.lastMark === undefined) &&
-        deps.workStarted?.(issueId),
-    );
+  /** ¿El plan agendado va por subtareas? */
+  const stepped = (linked: Linked) => Boolean(linked.steps?.length && linked.scheduled && linked.stepsPlan === linked.scheduled.planAt);
+
+  /**
+   * ¿Toca mandarle un arranque al agente? Sin subtareas: cuando empieza el bloque del plan
+   * aprobado (una vez). Con subtareas: cuando empieza el bloque de la siguiente (`step`).
+   */
+  function kickDue(issueId: string, linked: Linked): { step?: number } | undefined {
+    if (!linked.scheduled || linked.planApproved !== linked.scheduled.planAt || linked.review || linked.pending) return undefined;
+    if (stepped(linked)) {
+      // Todas entregadas (el agente cerró el trabajo): no hay más arranques, aunque queden bloques.
+      if (!deps.stepDue || !deps.stepKickoff || !WAITS_STEP.has(linked.lastMark) || linked.steps!.every((x) => x.doneAt !== undefined)) return undefined;
+      const step = deps.stepDue(issueId, linked);
+      return step === undefined ? undefined : { step };
+    }
+    if (!deps.kickoff || !WAITS_KICK.has(linked.lastMark) || linked.kickedPlan === linked.scheduled.planAt || linked.lastMark === "PASO") return undefined;
+    return deps.workStarted?.(issueId) ? {} : undefined;
+  }
+  const kickReady = (issueId: string, linked: Linked) => Boolean(kickDue(issueId, linked));
+
+  /** Manda el arranque (del plan o de la subtarea que toca), ya con el modelo de trabajo. */
+  async function kick(issueId: string, linked: Linked, snap: Snapshot, due: { step?: number }, why: string) {
+    const planAt = linked.scheduled!.planAt;
+    linked.pending = { prompt: due.step !== undefined ? await deps.stepKickoff!(issueId, linked, due.step) : await deps.kickoff!(issueId, linked), work: true };
+    if (linked.kickedPlan !== planAt || linked.kickedAt === undefined) linked.kickedAt = deps.now();
+    linked.kickedPlan = planAt;
+    if (due.step !== undefined) {
+      // Las anteriores ya tuvieron su bloque: quedan entregadas por el agente.
+      for (const s of linked.steps ?? []) if (s.n < due.step) s.doneAt ??= deps.now();
+      linked.kickedStep = due.step;
+    }
+    log(`#${issueId}: ${why} → arranque ${due.step !== undefined ? `de la subtarea ${due.step}/${linked.steps?.length ?? "?"} ` : ""}para el agente${cfg.model ? ` con ${cfg.model}` : ""}`);
+    await flush(issueId, linked, snap);
+  }
 
   /** Entrega el mensaje pendiente del vigilante, con el modelo que toca. */
   async function flush(issueId: string, linked: Linked, snap: Snapshot) {
@@ -415,10 +496,11 @@ export function createCycle(deps: CycleDeps) {
     linked.storyAt = deps.now();
 
     // El resumen del plan que aprobó el propietario, para el supervisor y la agenda: el último que presentó el agente.
-    const planned = assistants.map((m) => ({ at: m.createdAt, plan: extractPlanSummary(textOf(m)) })).filter((x) => x.plan).pop();
+    const planned = assistants.map((m) => ({ at: m.createdAt, text: textOf(m), plan: extractPlanSummary(textOf(m)) })).filter((x) => x.plan).pop();
     if (planned) {
       linked.plan = planned.plan;
       linked.planAt = planned.at;
+      linked.planSteps = parseSteps(planned.text, deps.people);
     }
     await scheduleIfApproved(issueId, linked, snap);
 
@@ -444,13 +526,10 @@ export function createCycle(deps: CycleDeps) {
     const fresh = assistants.filter((m) => m.createdAt > since && m.completedAt !== undefined);
     const marked = fresh.map((m) => ({ m, mark: parseStage(textOf(m)) })).filter((x) => x.mark).pop();
     if (!marked) {
-      // 4b. Empezó el bloque de un plan aprobado: arranque para el agente, con el modelo de trabajo.
-      if (kickReady(issueId, linked)) {
-        linked.pending = { prompt: await deps.kickoff!(issueId, linked), work: true };
-        linked.kickedPlan = linked.scheduled!.planAt;
-        linked.kickedAt = deps.now();
-        log(`#${issueId}: empezó su bloque → arranque para el agente${cfg.model ? ` con ${cfg.model}` : ""}`);
-        await flush(issueId, linked, snap);
+      // 4b. Empezó el bloque de un plan aprobado (o de su siguiente subtarea): arranque para el agente, con el modelo de trabajo.
+      const due = kickDue(issueId, linked);
+      if (due) {
+        await kick(issueId, linked, snap, due, "empezó su bloque");
         return;
       }
       // Terminó sin marca: se le recuerda una vez por ciclo, solo si conoce el protocolo.
@@ -471,6 +550,9 @@ export function createCycle(deps: CycleDeps) {
     if (mark !== "EN ESPERA") linked.pausedFrom = undefined;
     // Si el agente ya ejecutó, el plan estaba aprobado aunque no se haya visto la aprobación.
     if (mark === "EJECUTADO") await scheduleIfApproved(issueId, linked, snap, true);
+    // Subtareas entregadas por el agente: la que tocaba (PASO) o todas (trabajo terminado).
+    if (stepped(linked) && (mark === "PASO" || mark === "EJECUTADO"))
+      for (const s of linked.steps!) if (mark === "EJECUTADO" || s.n <= (linked.kickedStep ?? 0)) s.doneAt ??= marked.m.createdAt;
 
     if (NEEDS_REVIEW.has(mark)) {
       const kind: ReviewKind = mark === "RESPUESTA" ? "respuesta" : "trabajo";
@@ -518,7 +600,7 @@ export function createCycle(deps: CycleDeps) {
       await scheduleIfApproved(issueId, linked, snap);
       log(`#${issueId}: APROBADO${linked.scheduled?.planAt === linked.planAt ? " → espera a que empiece su bloque" : " (aún sin agendar: no encuentro la aprobación del propietario o la agenda falló)"}`);
     } else {
-      log(`#${issueId}: ${mark}${mark === "PLAN" ? " → espera la aprobación del propietario" : mark === "CIERRE" ? " → espera la decisión de cierre del propietario" : mark === "NO ES NUESTRO" ? " → detenido; el propietario decide qué se comenta" : ""}`);
+      log(`#${issueId}: ${mark}${mark === "PLAN" ? " → espera la aprobación del propietario" : mark === "PASO" ? ` → subtarea ${linked.kickedStep ?? "?"}/${linked.steps?.length ?? "?"} entregada; espera el bloque de la siguiente` : mark === "CIERRE" ? " → espera la decisión de cierre del propietario" : mark === "NO ES NUESTRO" ? " → detenido; el propietario decide qué se comenta" : ""}`);
     }
     linked.handledAt = marked.m.createdAt;
     linked.lastMark = mark;
@@ -526,13 +608,8 @@ export function createCycle(deps: CycleDeps) {
     linked.nudged = false;
     save();
     // El arranque no espera al siguiente sondeo si el bloque ya empezó.
-    if (kickReady(issueId, linked)) {
-      linked.pending = { prompt: await deps.kickoff!(issueId, linked), work: true };
-      linked.kickedPlan = linked.scheduled!.planAt;
-      linked.kickedAt = deps.now();
-      log(`#${issueId}: su bloque ya empezó → arranque para el agente${cfg.model ? ` con ${cfg.model}` : ""}`);
-      await flush(issueId, linked, snap);
-    }
+    const due = kickDue(issueId, linked);
+    if (due) await kick(issueId, linked, snap, due, "su bloque ya empezó");
   }
 
   /**
@@ -540,7 +617,7 @@ export function createCycle(deps: CycleDeps) {
    * sigue (agendar, pedir la publicación, avisar al agente) y lo dispara si la conversación está
    * en pausa. Lanza `DecisionError` si esa decisión no aplica ahora.
    */
-  async function decide(issueId: string, linked: Linked, input: { decision: AgendaDecision; note?: string }): Promise<string> {
+  async function decide(issueId: string, linked: Linked, input: { decision: AgendaDecision; note?: string; /** Al aprobar: antes de qué petición entra en la cola. */ before?: number }): Promise<string> {
     if (!linked.taskId) throw new DecisionError("Esa petición no tiene conversación.");
     const now = deps.now();
     const note = input.note?.trim().slice(0, 2000) || undefined;
@@ -552,6 +629,7 @@ export function createCycle(deps: CycleDeps) {
         if (input.decision === "aprobar") {
           linked.decision = { kind: "plan", value: "APROBAR", at: now };
           linked.lastMark = "APROBADO";
+          if (input.before !== undefined) linked.order = { before: input.before };
           await scheduleIfApproved(issueId, linked, undefined);
           done = linked.scheduled?.planAt === linked.planAt ? `Plan aprobado: ${linked.scheduled.summary}.` : "Plan aprobado. La agenda no respondió: lo aparto en cuanto conteste.";
         } else {
@@ -625,5 +703,5 @@ export function createCycle(deps: CycleDeps) {
     return done;
   }
 
-  return { cycle, resetCycle, decide };
+  return { cycle, resetCycle, decide, kickReady };
 }

@@ -12,7 +12,14 @@ const answered = (option: string): Part => ({ kind: "tool", tool: "question", st
 function scene(
   extra: Partial<Linked> = {},
   cfg: Partial<{ model: string; analysisModel: string | undefined; reviewModel: string | undefined; maxFixes: number; maxReviews: number; reviewTimeoutMs: number }> = {},
-  agenda?: { fails?: () => boolean; gate?: () => { wait: boolean; until?: number }; started?: () => boolean; timing?: () => { until: string; now: string } | undefined },
+  agenda?: {
+    fails?: () => boolean;
+    gate?: () => { wait: boolean; until?: number };
+    started?: () => boolean;
+    timing?: () => { until: string; now: string } | undefined;
+    /** Subtarea cuyo bloque ya empezó (la mayor); el vigilante manda la siguiente que no haya arrancado. */
+    stepStarted?: () => number;
+  },
 ) {
   let clock = 1_000_000;
   const tick = () => (clock += 1000);
@@ -27,6 +34,7 @@ function scene(
   let preview: Approved | undefined;
   let publishFails = false;
   const scheduled: string[] = [];
+  const orders: unknown[] = [];
   const kinds: string[] = [];
   const { cycle, decide } = createCycle({
     task: async () => {
@@ -54,6 +62,13 @@ function scene(
       ? async (_issue, l) => {
           if (agenda.fails?.()) throw new Error("No pude conectar con la agenda.");
           scheduled.push(l.plan ?? "");
+          orders.push(l.order);
+          // Como main.ts: las subtareas del plan aprobado pasan a ser las del plan agendado.
+          if (l.planSteps?.length) {
+            l.steps = l.planSteps.map((x) => ({ ...x }));
+            l.stepsPlan = l.planAt;
+            l.kickedStep = undefined;
+          } else l.steps = undefined;
           return "3 h de trabajo: mar 17 nov, 09:00–12:00";
         }
       : undefined,
@@ -61,17 +76,20 @@ function scene(
     workStarted: agenda?.started ? () => agenda.started!() : undefined,
     kickoff: agenda?.started ? async (_issue, l) => `Aviso del vigilante: empezó el bloque de #39015 en la agenda.\n${l.plan ?? ""}` : undefined,
     closeTiming: agenda?.timing ? () => agenda.timing!() : undefined,
+    people: [{ key: "daniel", name: "Daniel" }],
+    stepDue: agenda?.stepStarted ? (_issue, l) => [...(l.steps ?? [])].find((x) => x.n > (l.kickedStep ?? 0) && x.n <= agenda.stepStarted!())?.n : undefined,
+    stepKickoff: agenda?.stepStarted ? async (_issue, l, n) => `Aviso del vigilante: empezó el bloque de la subtarea ${n} de ${l.steps?.length} de #39015.` : undefined,
     save: () => {},
     log: (line) => logs.push(line),
     now: () => tick(),
     cfg: { model: WORK, reviewModel: REVIEW, maxFixes: 1, maxReviews: 2, reviewTimeoutMs: 30 * 60_000, ...cfg },
   });
   return {
-    linked, sent, models, published, logs, conv, messages, scheduled, kinds,
+    linked, sent, models, published, logs, conv, messages, scheduled, kinds, orders,
     fetches: () => fetches,
     clock: () => clock,
     run: () => cycle("39015", linked),
-    decide: (decision: Parameters<typeof decide>[2]["decision"], note?: string) => decide("39015", linked, { decision, note }),
+    decide: (decision: Parameters<typeof decide>[2]["decision"], note?: string, before?: number) => decide("39015", linked, { decision, note, before }),
     agent: (text: string, ...parts: Part[]) => messages.push({ role: "assistant", createdAt: tick(), completedAt: tick(), parts: [...parts, { kind: "text", text }] }),
     owner: (text: string) => messages.push({ role: "user", createdAt: tick(), parts: [{ kind: "text", text }] }),
     setPreview: (notes: string | undefined) => {
@@ -620,4 +638,138 @@ test("el comentario que edita el propietario es el que se publica, aunque la vis
   await s.run();
   assert.equal(s.published.length, 1);
   assert.equal(s.published[0]!.notes, mine);
+});
+
+// ---------- subtareas: el agente trabaja paso a paso (30/11/2026) ----------
+
+const PLAN_STEPS = [
+  PLAN,
+  "- **Tiempo estimado:** 4 h",
+  "- **Orden en la agenda:** al final",
+  "- **Dependencia frontal:** ninguna",
+  "",
+  "**Subtareas**",
+  "1. Ejecución: el puente — 2 h",
+  "2. Documentación: nota del servicio — 1 h",
+  "3. Junta con Daniel: revisión — 1 h",
+].join("\n");
+
+test("con subtareas, el arranque es por subtarea: cada una empieza con su bloque y solo la última entra a supervisión", async () => {
+  let started = 0;
+  const s = scene({ agendaSince: 0, kind: "trabajo", mode: "analisis", protocol: 3 }, {}, { stepStarted: () => started });
+  s.agent(`${PLAN_STEPS}\n\n¿Apruebo el plan?\n\nEtapa: PLAN`);
+  await s.run();
+  assert.deepEqual(s.linked.planSteps?.map((x) => [x.n, x.kind, x.minutes, x.person]), [[1, "ejecucion", 120, undefined], [2, "documentacion", 60, undefined], [3, "junta", 60, "daniel"]]);
+  assert.match(s.linked.plan ?? "", /Orden en la agenda/);
+  s.owner("sí, dale");
+  s.agent("Aprobado; espero el aviso de mi primer bloque.\n\nEtapa: APROBADO");
+  await s.run();
+  assert.equal(s.scheduled.length, 1);
+  assert.equal(s.linked.steps?.length, 3);
+  assert.equal(s.sent.length, 0, "ningún bloque ha empezado: no se le manda nada");
+
+  started = 1;
+  await s.run();
+  assert.equal(s.sent.length, 1);
+  assert.match(s.sent[0]!, /subtarea 1 de 3/);
+  assert.equal(s.linked.kickedStep, 1);
+  assert.equal(s.linked.mode, "trabajo");
+  await s.run();
+  assert.equal(s.sent.length, 1, "el arranque de cada subtarea se manda una sola vez");
+
+  // Terminó la primera y la segunda aún no empieza: espera.
+  s.agent("Hecho: el puente, con sus pruebas.\n\nEtapa: PASO");
+  await s.run();
+  assert.equal(s.linked.lastMark, "PASO");
+  assert.equal(s.linked.steps![0]!.doneAt !== undefined, true);
+  assert.equal(s.linked.steps![1]!.doneAt, undefined);
+  assert.equal(s.sent.length, 1);
+  assert.equal(s.linked.review, undefined, "un paso intermedio no gasta al supervisor");
+  assert.match(s.logs.join("\n"), /PASO → subtarea 1\/3 entregada; espera el bloque de la siguiente/);
+
+  started = 2;
+  await s.run();
+  assert.match(s.sent[1]!, /subtarea 2 de 3/);
+  // La tercera empezó mientras el agente seguía con la segunda: se le manda en cuanto entrega.
+  started = 3;
+  s.conv.status = "running";
+  await s.run();
+  assert.equal(s.sent.length, 2, "con un turno en marcha no se cruza");
+  s.conv.status = "idle";
+  s.agent("Hecho: la nota del servicio.\n\nEtapa: PASO");
+  await s.run();
+  assert.equal(s.sent.length, 3);
+  assert.match(s.sent[2]!, /subtarea 3 de 3/);
+  assert.equal(s.linked.kickedStep, 3);
+
+  // La última cierra el trabajo: entra el supervisor y todas quedan entregadas.
+  s.setPreview("Hola Hugo, ya quedó. 🐼");
+  s.agent("Guion de la junta listo y trabajo entregado.\n\nEtapa: EJECUTADO");
+  await s.run();
+  assert.ok(s.linked.review, "la última subtarea entra a supervisión");
+  assert.equal(s.linked.steps!.every((x) => x.doneAt !== undefined), true);
+  await s.run();
+  assert.equal(s.sent.filter((t) => /subtarea \d de 3/.test(t)).length, 3, "no hay más arranques");
+});
+
+test("una respuesta a un comentario a media semana no detiene las subtareas, y un bloqueo sí", async () => {
+  let started = 1;
+  const s = scene({ agendaSince: 0, kind: "trabajo", mode: "analisis", protocol: 3 }, { reviewModel: undefined }, { stepStarted: () => started });
+  s.agent(`${PLAN_STEPS}\n\nEtapa: PLAN`);
+  await s.run();
+  await s.decide("aprobar");
+  assert.match(s.sent[0]!, /subtarea 1 de 3/);
+  s.agent("Listo.\n\nEtapa: PASO");
+  await s.run();
+  // Llega un comentario y el agente contesta que no pide nada.
+  s.agent("Es un «gracias».\n\nEtapa: SIN RESPUESTA");
+  await s.run();
+  assert.equal(s.sent.length, 1);
+  started = 2;
+  await s.run();
+  assert.equal(s.sent.length, 2, "el comentario ya quedó atendido: la siguiente subtarea arranca a su hora");
+  assert.match(s.sent[1]!, /subtarea 2 de 3/);
+  // …pero un bloqueo deja todo detenido hasta que él lo destrabe y el agente retome con PASO.
+  s.agent("Falta el acceso a producción.\n\nEtapa: BLOQUEADO");
+  await s.run();
+  started = 3;
+  await s.run();
+  assert.equal(s.sent.length, 2);
+  s.owner("ya tienes acceso, sigue");
+  s.agent("Retomo y termino la nota.\n\nEtapa: PASO");
+  await s.run();
+  assert.match(s.sent[2]!, /subtarea 3 de 3/);
+  // Si el agente cierra el trabajo antes de tiempo, no hay más arranques aunque queden bloques.
+  const e = scene({ agendaSince: 0, kind: "trabajo", protocol: 3 }, { reviewModel: undefined }, { stepStarted: () => 3 });
+  e.agent(`${PLAN_STEPS}\n\nEtapa: PLAN`);
+  await e.run();
+  await e.decide("aprobar");
+  e.setPreview("Listo. 🐼");
+  e.agent("Lo hice todo de una vez.\n\nEtapa: EJECUTADO");
+  await e.run();
+  await e.run();
+  assert.equal(e.sent.filter((t) => /subtarea \d de 3/.test(t)).length, 1);
+});
+
+test("al aprobar se puede decir dónde va: «antes de la 39137» en el chat, o `antes` desde la Agenda", async () => {
+  const s = scene({ agendaSince: 0, kind: "trabajo", protocol: 3 }, {}, { stepStarted: () => 0 });
+  s.agent(`${PLAN_STEPS}\n\nEtapa: PLAN`);
+  await s.run();
+  s.owner("Sí, apruébalo, pero ponla antes de la 39137");
+  s.agent("Aprobado.\n\nEtapa: APROBADO");
+  await s.run();
+  assert.deepEqual(s.orders, [{ before: 39137 }]);
+  assert.equal(s.linked.order, undefined, "ya agendado, la indicación no se arrastra al siguiente plan");
+
+  const a = scene({ agendaSince: 0, kind: "trabajo", protocol: 3 }, {}, { stepStarted: () => 0 });
+  a.agent(`${PLAN_STEPS}\n\nEtapa: PLAN`);
+  await a.run();
+  await a.decide("aprobar", undefined, 39193);
+  assert.deepEqual(a.orders, [{ before: 39193 }]);
+  // Sin indicación, decide lo que propone el plan (lo lee main.ts del resumen).
+  const b = scene({ agendaSince: 0, kind: "trabajo", protocol: 3 }, {}, { stepStarted: () => 0 });
+  b.agent(`${PLAN_STEPS}\n\nEtapa: PLAN`);
+  await b.run();
+  await b.decide("aprobar");
+  assert.deepEqual(b.orders, [undefined]);
 });

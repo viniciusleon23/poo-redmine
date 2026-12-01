@@ -12,6 +12,10 @@
  *   POST /agenda/issues/:id/comment  {notes}    tu versión del comentario de cierre: es la que se publica
  *   GET  /agenda/issues/:id/readme              el README para el frontal que dejó Poo, para compartirlo
  *   POST /agenda/reservar {text, crear?}        «Reservar tiempo» con una frase: sin `crear` dice qué entendió y si choca; con `crear`, lo aparta
+ *   POST /agenda/issues/:id/priorizar {antes}   «va antes»: adelanta esa petición a antes de la #antes y recorre lo demás
+ *   POST /agenda/issues/:id/reacomodar {antes?} vuelve a apartar las subtareas que aún no empiezan (p. ej. tras liberar su tiempo en la agenda)
+ *   GET  /agenda/menciones?todas=1              menciones al propietario en Redmine: las pendientes, o todas con su traza
+ *   POST /agenda/menciones/:id {estado}         vista | atendida | atender (Poo la analiza; nada se publica solo)
  *   POST /agenda/sync                           vuelve a leer la agenda ahora
  *   POST /agenda/avisos                         avisos (webhooks) de la agenda, verificados por firma
  */
@@ -20,7 +24,9 @@ import { createServer } from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { CardState, IssueRelative, Turn } from "./cards.ts";
 import { PlanError } from "./planner.ts";
-import type { AgendaItem, Planner, Reservation } from "./planner.ts";
+import type { AgendaItem, Planner, QueueEntry, Reservation } from "./planner.ts";
+import type { Mention } from "../redmine/mentions.ts";
+import type { QueueOrder, StepKind } from "../redmine/steps.ts";
 import { dateKey, dayStart } from "./slots.ts";
 import { buildTimeline } from "./timeline.ts";
 import type { DayTimeline } from "./timeline.ts";
@@ -98,6 +104,24 @@ export interface IssueCard {
   mode?: "analisis" | "trabajo";
   /** Qué quedó publicado en Redmine, en una línea. */
   published?: { at: number; result: string };
+  /** Las subtareas del plan: las que propone (mientras lo apruebas) o las ya agendadas, con su bloque y su subtarea de Redmine. */
+  steps?: {
+    n: number;
+    kind: StepKind;
+    title: string;
+    minutes: number;
+    with?: string;
+    start?: number;
+    end?: number;
+    subtaskId?: number;
+    subtaskUrl?: string;
+    state: "propuesta" | "agendada" | "en_curso" | "hecha";
+    error?: string;
+  }[];
+  /** Dónde propone el plan que entre en la cola (mientras espera tu aprobación). */
+  order?: QueueOrder;
+  /** Lo que se recorrió o no se pudo recorrer al agendarla. */
+  queueNotes?: string[];
 }
 
 export type IssueDecision = "aprobar" | "ajustar" | "finalizar" | "programar" | "rechazar" | "esperar" | "retomar";
@@ -118,6 +142,10 @@ export interface AgendaView {
   /** La jornada completa de cada día, con sus tiempos libres (agenda/timeline.ts). */
   timeline: DayTimeline[];
   issues: IssueCard[];
+  /** La cola de trabajo: cada petición con tiempo por delante, por orden. */
+  queue?: QueueEntry[];
+  /** Menciones en Redmine que siguen esperándote. */
+  mentions?: Mention[];
 }
 
 export interface WatchBeat {
@@ -142,7 +170,14 @@ export interface AgendaHttpOptions {
   publishNow(issueId: number): Promise<void>;
   plan(issueId: number, minutes: number): Promise<void>;
   /** Decisión del propietario desde la Agenda; devuelve qué pasó, en una línea. */
-  decide?(issueId: number, decision: IssueDecision, note?: string): Promise<string>;
+  decide?(issueId: number, decision: IssueDecision, note?: string, before?: number): Promise<string>;
+  queue?(): QueueEntry[];
+  /** «Va antes»: adelanta una petición ya apartada; devuelve cómo quedó, en una línea. */
+  prioritize?(issueId: number, before: number): Promise<string>;
+  /** «Reacomodar»: vuelve a apartar las subtareas sin empezar; devuelve cómo quedó. */
+  replan?(issueId: number, before?: number): Promise<string>;
+  mentions?(all: boolean): Mention[];
+  markMention?(id: string, what: "vista" | "atendida" | "atender"): Promise<string>;
   /** El propietario edita el comentario de cierre. */
   setComment?(issueId: number, notes: string): Promise<void>;
   /** README para el frontal de esa petición. */
@@ -182,7 +217,7 @@ async function readBody(req: IncomingMessage, limit = 256 * 1024) {
 const STATUS: Record<PlanError["code"], number> = { sin_hueco: 409, ocupado: 409, no_movible: 409, no_encontrada: 404, datos: 400, agenda: 502, no_aplica: 409 };
 
 /** Construye la vista de `days` días a partir de `from` (YYYY-MM-DD local). */
-export function buildView(options: Pick<AgendaHttpOptions, "planner" | "week" | "now" | "issues" | "watch">, from: string | undefined, days: number): AgendaView {
+export function buildView(options: Pick<AgendaHttpOptions, "planner" | "week" | "now" | "issues" | "watch" | "queue" | "mentions">, from: string | undefined, days: number): AgendaView {
   const { planner, week } = options;
   const now = options.now();
   const today = dateKey(now, week.timeZone);
@@ -212,6 +247,8 @@ export function buildView(options: Pick<AgendaHttpOptions, "planner" | "week" | 
       issues: new Map(issues.map((c) => [c.issueId, { turn: c.turn, state: c.state }])),
     }),
     issues,
+    queue: options.queue?.(),
+    mentions: options.mentions?.(false),
   };
 }
 
@@ -272,14 +309,36 @@ export function startAgendaHttp(options: AgendaHttpOptions) {
       return send(200, { data: found });
     }
 
-    const issue = /^\/agenda\/issues\/(\d{1,9})\/(plan|publish|decision|comment)$/.exec(path);
+    if (req.method === "GET" && path === "/agenda/menciones") return send(200, { data: { mentions: options.mentions?.(url.searchParams.get("todas") === "1") ?? [] } });
+    const mention = /^\/agenda\/menciones\/(\d{1,9}-\d{1,9})$/.exec(path);
+    if (mention && req.method === "POST") {
+      const body = JSON.parse((await readBody(req)) || "{}") as { estado?: unknown };
+      const what = (["vista", "atendida", "atender"] as const).find((w) => w === body.estado);
+      if (!what || !options.markMention) throw new PlanError("datos", "El estado va en `estado`: vista, atendida o atender.");
+      return send(200, { data: { ok: true, done: await options.markMention(mention[1]!, what) } });
+    }
+
+    const issue = /^\/agenda\/issues\/(\d{1,9})\/(plan|publish|decision|comment|priorizar|reacomodar)$/.exec(path);
     if (issue && req.method === "POST") {
       const id = Number(issue[1]);
+      if (issue[2] === "priorizar") {
+        const body = JSON.parse((await readBody(req)) || "{}") as { antes?: unknown };
+        const before = Number(body.antes);
+        if (!Number.isInteger(before) || before <= 0 || before === id || !options.prioritize) throw new PlanError("datos", "Dime antes de qué petición va, en `antes`.");
+        return send(200, { data: { ok: true, done: await options.prioritize(id, before) } });
+      }
+      if (issue[2] === "reacomodar") {
+        const body = JSON.parse((await readBody(req)) || "{}") as { antes?: unknown };
+        const before = Number(body.antes);
+        if (!options.replan) throw new PlanError("datos", "No disponible.");
+        return send(200, { data: { ok: true, done: await options.replan(id, Number.isInteger(before) && before > 0 && before !== id ? before : undefined) } });
+      }
       if (issue[2] === "decision") {
-        const body = JSON.parse((await readBody(req)) || "{}") as { decision?: unknown; note?: unknown };
+        const body = JSON.parse((await readBody(req)) || "{}") as { decision?: unknown; note?: unknown; antes?: unknown };
         const decision = DECISIONS.find((d) => d === body.decision);
         if (!decision || !options.decide) throw new PlanError("datos", "Falta la decisión.");
-        const done = await options.decide(id, decision, typeof body.note === "string" ? body.note : undefined);
+        const before = Number(body.antes);
+        const done = await options.decide(id, decision, typeof body.note === "string" ? body.note : undefined, Number.isInteger(before) && before > 0 && before !== id ? before : undefined);
         return send(200, { data: { ok: true, done } });
       }
       if (issue[2] === "comment") {

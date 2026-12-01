@@ -25,11 +25,30 @@
  *     por la API y la petición en «Terminado por Desarrollo». Con «A su hora» nada sube hasta
  *     que termina el bloque; el vigilante lo dispara solo.
  *
+ * Ajuste del 30/11/2026 (indicación del propietario tras revisar las conversaciones de ese día):
+ *
+ *  - El acuse y el aviso de «En curso» ya **no llevan 🐼**: el panda va solo en el comentario de
+ *    cierre. Nunca se le deja un acuse a una petición que abrió la propia cuenta.
+ *  - El plan trae la **solución**, las **horas humanas**, los **días** y sus **subtareas**
+ *    (ejecución, pruebas, documentación, publicación y junta de revisión con Gigdem o Daniel
+ *    cuando aplica). El detalle va según lo que se pide: relajado en una incidencia puntual,
+ *    completo en un Gherkin, un requerimiento o un documento.
+ *  - Al aprobar, cada subtarea queda **en la agenda con su bloque** y se crea en Redmine a
+ *    nombre del propietario conforme llega su día. El agente trabaja **paso a paso**: empieza
+ *    cada subtarea cuando empieza su bloque y la cierra con `Etapa: PASO`.
+ *  - Una petición nueva dice **dónde entra en la cola** («al final» o «antes de #N»): si va
+ *    antes, lo demás se recorre en la agenda y en Redmine.
+ *
  * El vigilante avanza por la marca `Etapa:` con la que el agente cierra cada mensaje, no por
  * conteo de herramientas. Toda afirmación lleva su fuente (regla de evidencia).
  */
 
+import { KIND_LABEL, stepSubject } from "./steps.ts";
+import type { PlanStep } from "./steps.ts";
+
 export const DECISION = "Decisiones/2026-11-18-redmine-publicar-es-todo-y-reglas-de-flujo.md";
+/** Subtareas calendarizadas, cola de trabajo, acuse sin panda y menciones (30/11/2026). */
+export const DECISION_STEPS = "Decisiones/2026-11-30-redmine-subtareas-en-la-agenda-cola-y-menciones.md";
 
 /** Estado al que pasa una asignación recién tomada, mientras se analiza. */
 export const ANALYSIS_STATUS = "En análisis o en revisión";
@@ -58,24 +77,25 @@ export function greeting(hour: number) {
 }
 
 /**
- * Catálogo de acuses al tomar la petición (pasa a análisis): mismo fondo (ya lo tengo, trabajaré
- * en ello), distinta forma, para que no se lea siempre el mismo mensaje. `{n}` es el nombre con
- * espacio delante (o nada) y `{s}` el saludo.
+ * Catálogo de acuses al tomar la petición (pasa a análisis): mismo fondo (ya lo tengo, lo estoy
+ * revisando), distinta forma, para que no se lea siempre el mismo mensaje. `{n}` es el nombre con
+ * espacio delante (o nada) y `{s}` el saludo. **Sin 🐼**: el panda va solo en el cierre
+ * (indicación del propietario, 2026-11-30).
  */
 export const ACK_CATALOG = [
-  "Hola{n}, trabajaré en ello.",
-  "Hola{n}, {s}. Ya lo tengo; lo analizo y te comento por aquí.",
+  "Hola{n}, lo estoy revisando.",
+  "Hola{n}, {s}. Ya lo tengo; lo reviso y te comento por aquí.",
   "Hola{n}, recibido. Me pongo a revisarlo.",
   "{S}{n}. Lo reviso y te aviso por este medio.",
   "Hola{n}, enterado. Lo analizo y te digo cómo queda.",
   "Hola{n}, {s}. Lo tomo; primero lo analizo y te confirmo tiempos por aquí.",
-  "Hola{n}, ya lo vi. Trabajaré en ello y te mantengo al tanto.",
+  "Hola{n}, ya lo vi. Lo estoy revisando y te mantengo al tanto.",
   "{S}{n}. Recibido, empiezo con el análisis.",
   "Hola{n}, cuenta con ello. Lo reviso y te escribo por aquí.",
   "Hola{n}, {s}. Queda conmigo; lo analizo y te comento.",
 ] as const;
 
-/** Catálogo de avisos al pasar a «En curso»: ya empecé a trabajarlo. */
+/** Catálogo de avisos al pasar a «En curso»: ya empecé a trabajarlo. Tampoco lleva 🐼. */
 export const START_CATALOG = [
   "Hola{n}, ya estoy trabajando en ello.",
   "Hola{n}, {s}. Empiezo con esto; te aviso por aquí en cuanto quede.",
@@ -89,6 +109,9 @@ export const START_CATALOG = [
 
 type PhraseOptions = { last?: number; random?: () => number; hour?: number };
 
+/** Firma del comentario de cierre (la agrega bin/redmine_comentar.py). No va en acuses ni avisos. */
+export const PANDA = "🐼";
+
 /** Frase de un catálogo al azar, sin repetir la última que recibió esa persona; devuelve también su índice. */
 function phrase(catalog: readonly string[], authorName: string, opts: PhraseOptions = {}) {
   const name = (authorName || "").trim().split(/\s+/)[0] ?? "";
@@ -100,7 +123,7 @@ function phrase(catalog: readonly string[], authorName: string, opts: PhraseOpti
     .replace("{n}", name ? ` ${name}` : "")
     .replace("{s}", s)
     .replace("{S}", s[0]!.toUpperCase() + s.slice(1));
-  return { index, text: `${text} 🐼` };
+  return { index, text };
 }
 
 /** Acuse que el vigilante publica al tomar la petición, junto al paso a análisis. */
@@ -119,6 +142,7 @@ export function mexicoHour(now = new Date()) {
  * Marca con la que el agente cierra cada mensaje. El vigilante solo actúa sobre estas:
  *  - PLAN: plan presentado, espera la aprobación del propietario.
  *  - APROBADO: el propietario aprobó el plan; el agente espera a que empiece su bloque.
+ *  - PASO: terminó la subtarea que le tocaba; espera a que empiece el bloque de la siguiente.
  *  - NO ES NUESTRO: alcance ajeno, detenido.
  *  - EJECUTADO: implementado y probado, con la vista previa del comentario → supervisor.
  *  - RESPUESTA: respuesta a un comentario lista en vista previa → supervisor.
@@ -131,12 +155,12 @@ export function mexicoHour(now = new Date()) {
  *  - CERRADO: confirmación final, ya publicado; no hay nada más que hacer.
  */
 export type StageMark =
-  | "PLAN" | "APROBADO" | "NO ES NUESTRO" | "EJECUTADO" | "RESPUESTA" | "SIN RESPUESTA"
+  | "PLAN" | "APROBADO" | "PASO" | "NO ES NUESTRO" | "EJECUTADO" | "RESPUESTA" | "SIN RESPUESTA"
   | "CIERRE" | "DESPLEGADO" | "SIN DESPLIEGUE" | "PROGRAMADO" | "RECHAZADO" | "EN ESPERA" | "BLOQUEADO" | "CERRADO";
 
-const MARKS: StageMark[] = ["NO ES NUESTRO", "SIN RESPUESTA", "SIN DESPLIEGUE", "EN ESPERA", "PLAN", "APROBADO", "CIERRE", "EJECUTADO", "RESPUESTA", "DESPLEGADO", "PROGRAMADO", "RECHAZADO", "BLOQUEADO", "CERRADO"];
+const MARKS: StageMark[] = ["NO ES NUESTRO", "SIN RESPUESTA", "SIN DESPLIEGUE", "EN ESPERA", "PLAN", "PASO", "APROBADO", "CIERRE", "EJECUTADO", "RESPUESTA", "DESPLEGADO", "PROGRAMADO", "RECHAZADO", "BLOQUEADO", "CERRADO"];
 /** Todas las marcas, para recordárselas al agente. */
-export const MARK_LIST = "PLAN, APROBADO, EJECUTADO, RESPUESTA, CIERRE, SIN RESPUESTA, NO ES NUESTRO, BLOQUEADO, EN ESPERA, RECHAZADO, PROGRAMADO, DESPLEGADO o SIN DESPLIEGUE";
+export const MARK_LIST = "PLAN, APROBADO, PASO, EJECUTADO, RESPUESTA, CIERRE, SIN RESPUESTA, NO ES NUESTRO, BLOQUEADO, EN ESPERA, RECHAZADO, PROGRAMADO, DESPLEGADO o SIN DESPLIEGUE";
 const MARK_RE = new RegExp(`^\\s*(?:>\\s*)?Etapa\\s*:\\s*(${MARKS.join("|")})\\b`, "gim");
 const clean = (text: string) => text.replace(/[*_`]/g, "");
 
@@ -155,6 +179,7 @@ const MARK_RULES = [
   "- `Etapa: NO ES NUESTRO` — el trabajo no nos toca; paraste.",
   "- `Etapa: PLAN` — presentaste el plan y esperas mi aprobación.",
   "- `Etapa: APROBADO` — aprobé el plan; no implementes todavía: esperas el aviso de que empezó tu bloque en mi agenda.",
+  "- `Etapa: PASO` — terminaste la subtarea que te tocaba en este bloque (no es la última); esperas el aviso de la siguiente.",
   "- `Etapa: EJECUTADO` — implementado y probado de punta a punta, con la vista previa del comentario lista. Entra el supervisor.",
   "- `Etapa: BLOQUEADO` — falta algo que solo yo o un tercero resolvemos; di qué, en una línea.",
   "- `Etapa: EN ESPERA` — yo te pedí pausarla o no trabajarla todavía; no hagas nada más hasta que te diga.",
@@ -180,7 +205,9 @@ export function operatingRules() {
     "- Lo que no es nuestro (el frontal, otro equipo, un tercero o el cliente) no se implementa ni se propone implementar: va en el comentario como pendiente de su lado.",
     "- Me preguntas dos veces, y solo dos: al presentar el plan (lo apruebo yo) y en el cierre (Finalizar, A su hora, Rechazar o Esperar). Entre que empieza tu bloque y el cierre trabajas sin pedirme permiso.",
     "- Sin mi aprobación del plan no implementas. Sin mi decisión de cierre no hay push ni merge a `main`/`production`, ni despliegue, ni escrituras en datos de ningún ambiente.",
-    "- **Redmine avanza con mi agenda.** Al aprobar el plan, el vigilante aparta el bloque en mi agenda y pasa la petición a «En curso» con su fecha fin y su tiempo estimado. **Tú empiezas a ejecutar cuando el vigilante te avise que empezó ese bloque**, no antes. Si terminas antes del final del bloque, yo decido si se publica ya o a su hora. No prometas fechas en el comentario.",
+    "- **Redmine avanza con mi agenda.** Al aprobar el plan, el vigilante aparta en mi agenda un bloque por cada subtarea del plan y pasa la petición a «En curso» con su fecha fin y su tiempo estimado. **Trabajas paso a paso: empiezas cada subtarea cuando el vigilante te avise que empezó su bloque**, no antes, y no te adelantas a la siguiente. Si terminas antes del final del último bloque, yo decido si se publica ya o a su hora. No prometas fechas en el comentario.",
+    "- **Las subtareas, la agenda y los recordatorios son del vigilante.** No crees subtareas en Redmine, ni bloques o juntas en la agenda, ni temporizadores, recordatorios o scripts programados para «hacerlo a su hora»: propón las subtareas en el plan y el vigilante las calendariza, las suelta en Redmine conforme llega su día y te avisa cuando toca cada una. Si necesito apartar tiempo que no es de una petición (una junta, tiempo para revisar algo), dímelo y lo reservo yo con «Reservar tiempo».",
+    "- **Nunca le escribas a mi propia cuenta en Redmine.** Lo que abro yo (o el vigilante a mi nombre) no lleva acuses, avisos ni comentarios dirigidos a mí.",
     "- **Publicar es todo, en los dos ambientes**: merge a `main` (dev) **y** promoción a `production`, con los dos despliegues verificados, y entonces el comentario. Una petición no se entrega con el cambio solo en dev.",
     "- **Dime siempre en qué vas.** Antes de cada paso largo (pruebas, despliegue, esperas) escribe una línea `Avance: <etapa> — <qué haces y qué sigue>`. Nunca termines un turno «esperando» algo en segundo plano: espera dentro del turno y reporta el resultado, o di exactamente qué quedó pendiente y cierra con la marca que corresponda.",
     "- **El comentario en Redmine no lo publicas tú**: lo publica el vigilante por la API cuando finalizo. Tú solo dejas la vista previa. Tampoco cambias el estado, la asignación, la fecha fin ni el tiempo estimado, ni creas subtareas: todo eso lo hace el vigilante.",
@@ -207,13 +234,35 @@ export const PLAN_SUMMARY = [
   "**Resumen del plan**",
   "- **En una frase:** <quien la pide> pide … (una sola línea, llana; es lo que leo de un vistazo en mi agenda)",
   "- **Qué pidieron:** … (una o dos líneas, con sus palabras)",
-  "- **Qué cambiamos nosotros:** … (qué se toca, en llano)",
+  "- **Qué cambiamos nosotros:** … (la solución, en llano: qué se toca y cómo queda)",
   "- **Servicios afectados:** … (repos, lambdas, tablas; y a quién más puede pegarle según el grafo del Brain)",
   "- **Por qué es necesario:** … (una línea)",
   "- **Se puede:** sí | parcial | no — por qué, en una línea (si es parcial o no, qué parte no y qué propones)",
   "- **Tamaño del cambio:** bajo | medio | alto — por qué (bajo: no se toca código; medio: un servicio nuestro; alto: varios servicios, datos o el frontal)",
-  "- **Tiempo estimado:** N h (horas de trabajo nuestro, en número: `2 h`, `3.5 h`; es lo que se aparta en mi agenda)",
+  "- **Tiempo estimado:** N h (horas **humanas** de trabajo nuestro, en número: `2 h`, `3.5 h`; es la suma de las subtareas y lo que se aparta en mi agenda)",
+  "- **Días:** N (días hábiles que ocupa en mi agenda, contando lo que ya tengo apartado)",
+  "- **Orden en la agenda:** al final | antes de #NNNNN — por qué (ver «Mi ocupación»)",
   "- **Dependencia frontal:** ninguna | Daniel o Gigdem — qué tiene que implementar el frontal, en una línea",
+].join("\n");
+
+/** El bloque de subtareas que sigue al resumen: lo que el vigilante lleva a la agenda y a Redmine. */
+export const PLAN_STEPS = [
+  "**Subtareas**",
+  "1. Ejecución: <qué se hace> — N h",
+  "2. Documentación: <qué se documenta> — N h",
+  "3. Junta con Daniel: <qué se revisa> — N h",
+].join("\n");
+
+/** Cómo decidir las subtareas y el orden: relajado en lo puntual, con detalle en lo de fondo. */
+export const PLAN_STEP_RULES = [
+  "   Después del resumen, deja una línea en blanco y escribe el bloque **Subtareas** con ese formato exacto (una línea por subtarea, `N. <Tipo>: <qué> — <horas> h`). Son las actividades reales que vamos a ejecutar: el vigilante aparta un bloque en mi agenda por cada una, la crea en Redmine a mi nombre cuando llega su día y te avisa cuando empieza. Tú no las creas.",
+  "   - **Tipos:** `Análisis`, `Ejecución`, `Pruebas`, `Documentación`, `Publicación` y `Junta con <Daniel|Gigdem>`. El orden natural es planificación (si todavía falta análisis de fondo), ejecución, pruebas, documentación, publicación y, al final, la junta de revisión.",
+  "   - **Horas humanas**: lo que le tomaría a una persona del equipo, no lo que tardas tú. En múltiplos de media hora; una junta dura de 0.5 a 2 h. La suma de las subtareas es el **Tiempo estimado** del resumen.",
+  "   - **Criterio — cuánto detalle:**",
+  "     - *Petición ligera* (una incidencia puntual, un dato, una corrección de un solo punto, una configuración): relajado. Una o dos subtareas (`Ejecución` y, si se toca código, `Publicación`), o `**Subtareas:** ninguna` si es menos de una hora de un solo tirón. Sin junta.",
+  "     - *Petición de fondo* (un Gherkin, un requerimiento, un documento, varios servicios, algo que el frontal consume): con detalle. Una `Ejecución` por módulo o servicio, `Pruebas` (local y dev), `Documentación` al cerrar cada módulo o al final, `Publicación` (dev y producción) y **`Junta` de revisión** con Gigdem o Daniel cuando haya algo que explicarles, acordar o validar con ellos.",
+  "   - **Junta**: solo con Daniel o Gigdem, y solo si de verdad hace falta sentarse con ellos (explicar un contrato nuevo, validar un Gherkin, acordar un cambio del frontal). Si basta con que se enteren, eso va en el README y no hay junta.",
+  "   - **Orden en la agenda**: mira «Mi ocupación» (abajo). Si esta petición es más urgente que algo ya apartado —prioridad más alta, fecha fin pedida más cercana, o es corta y desbloquea a alguien—, propón `antes de #NNNNN` y di por qué: el vigilante la intercala ahí y **recorre** lo que sigue (agenda y fechas de Redmine). Si no, `al final`. No dejes nada sin calendarizar.",
 ].join("\n");
 
 /** Cómo llenar las dos líneas que el vigilante lee del resumen. */
@@ -249,12 +298,15 @@ export function workRules(issueId: number | string, author: string, commentTool:
   return [
     "Trabájala con el workflow de siempre (capnet-workflow y las skills que apliquen), en este orden:",
     `1. **Antecedentes y alcance.** Lee lo que el Brain ya tiene (abajo) y las sesiones previas (\`Solicitudes/**/poo-ia-*/Sesion.md\`). Decide de quién es el trabajo. Si el servicio, el dato o el código que hay que tocar **no** es de los nuestros (repos de \`capnet-workspace\`, nuestras lambdas, tablas y reportes), para ahí: dime en cinco líneas de quién es, con la evidencia, y el comentario de una o dos frases que yo pondría en Redmine. Cierra con \`Etapa: NO ES NUESTRO\`. Si después de investigar sigue dudoso, trátalo como ajeno y di qué falta para saberlo.`,
-    "2. **Plan.** Si es nuestro: diagnóstico con evidencia y el plan más simple que resuelve lo pedido. No implementes todavía. Termina el mensaje con este bloque, tal cual y corto:",
+    "2. **Análisis y plan.** Si es nuestro: el análisis lo haces tú, aquí —diagnóstico con evidencia, **la solución** más simple que resuelve lo pedido, cuánto toma en horas humanas y en días, y las subtareas que vamos a ejecutar—. No implementes todavía. Termina el mensaje con estos dos bloques, tal cual y cortos:",
     PLAN_SUMMARY,
+    "",
+    PLAN_STEPS,
     PLAN_FIELDS,
+    PLAN_STEP_RULES,
     `   Después pregúntame «¿Apruebo el plan?» y cierra con \`Etapa: PLAN\`. ${ASK_RULE}`,
-    "3. **Aprobación.** Cuando lo apruebe (desde la Agenda, o escribiendo «sí», «dale», «aprobado»): **no empieces a implementar**. El vigilante aparta el bloque en mi agenda, pasa la petición a «En curso» con su fecha fin y su tiempo estimado, y te avisa aquí cuando empiece ese bloque. Si te lo apruebo escribiendo, confírmalo en una línea y cierra con `Etapa: APROBADO`. Si pido ajustes, corrige el plan y vuelve a presentarlo con su resumen y `Etapa: PLAN`.",
-    "4. **Ejecución**, solo cuando el vigilante te avise que empezó tu bloque:",
+    "3. **Aprobación.** Cuando lo apruebe (desde la Agenda, o escribiendo «sí», «dale», «aprobado»; puedo decir también dónde va: «antes de la #NNNNN» o «al final»): **no empieces a implementar**. El vigilante aparta un bloque por subtarea en mi agenda, pasa la petición a «En curso» con su fecha fin y su tiempo estimado, y te avisa aquí cuando empiece cada bloque. Si te lo apruebo escribiendo, confírmalo en una línea y cierra con `Etapa: APROBADO`. Si pido ajustes, corrige el plan y vuelve a presentarlo con su resumen, sus subtareas y `Etapa: PLAN`.",
+    "4. **Ejecución, paso a paso.** Cuando el vigilante te avise que empezó el bloque de una subtarea, haz **esa** subtarea y nada más; si no es la última, cierra con `Etapa: PASO`. En la última (o si el plan no tiene subtareas) el trabajo termina así:",
     executionSteps(issueId, author, commentTool),
     "",
     MARK_RULES,
@@ -279,6 +331,80 @@ export function kickoffPrompt(input: { issueId: number | string; author: string;
   ].join("\n");
 }
 
+/** Lo que el agente necesita saber de una subtarea cuando empieza su bloque. */
+export type StepBrief = Pick<PlanStep, "n" | "kind" | "title" | "minutes"> & { personName?: string; subtaskId?: number };
+
+const stepLine = (s: StepBrief, mark = "") => `${mark}${s.n}. ${stepSubject(s, s.personName)} — ${s.minutes / 60} h${s.subtaskId ? ` (subtarea #${s.subtaskId})` : ""}`;
+
+/**
+ * Empezó el bloque de una subtarea: el agente hace esa y solo esa. En la última entrega todo el
+ * trabajo (README, vista previa del comentario) y cierra con `Etapa: EJECUTADO`; en las demás,
+ * con `Etapa: PASO`. Va completo porque puede atenderlo otro modelo.
+ */
+export function stepPrompt(input: { issueId: number | string; author: string; commentTool: string; plan?: string; steps: readonly StepBrief[]; step: number; until?: string }) {
+  const { issueId, author, commentTool, plan, steps, until } = input;
+  const current = steps.find((s) => s.n === input.step)!;
+  const last = !steps.some((s) => s.n > current.n);
+  const first = !steps.some((s) => s.n < current.n);
+  const head = `Aviso del vigilante: empezó el bloque de la subtarea ${current.n} de ${steps.length} de #${issueId}${until ? ` (termina ${until})` : ""}: **${stepSubject(current, current.personName)}** — ${current.minutes / 60} h.`;
+  const list = ["Las subtareas del plan aprobado (▶ la que toca ahora):", ...steps.map((s) => stepLine(s, s.n === current.n ? "▶ " : s.n < current.n ? "✓ " : "  "))];
+  const rules = [
+    "Sin mi decisión de cierre no hay push ni merge a `main`/`production`, ni despliegue, ni escrituras en datos de ningún ambiente. No publiques en Redmine, ni cambies su estado, ni crees o muevas subtareas, bloques o recordatorios: todo eso lo hace el vigilante.",
+    "Escribe una línea `Avance: <etapa> — <qué haces y qué sigue>` antes de cada paso largo. No termines el turno «esperando» algo: espera dentro del turno y reporta el resultado.",
+  ];
+  const what: string[] =
+    current.kind === "junta"
+      ? [
+          `Es una **junta${current.personName ? ` con ${current.personName}` : ""}** y ya está en mi agenda: no hay nada que implementar. Déjame listo el guion, corto: qué se hizo hasta ahora (con su evidencia), qué hay que explicarle o validar con ${current.personName ?? "esa persona"}, las decisiones que necesitamos de su lado y, si aplica, la ruta del README que le voy a compartir.`,
+        ]
+      : current.kind === "publicacion" && !last
+        ? ["Es la **publicación**: deja listo lo que entra a `main` (dev) y su promoción a `production` por cada repo (rama o PR, con sus pruebas en verde) y dime qué falta en producción además del código. **No subas nada todavía**: se publica con mi decisión de cierre."]
+        : current.kind === "documentacion"
+          ? ["Es **documentación**: actualiza el Brain (nota del servicio, decisión si la hubo) y, si el cambio toca algo que el frontal consume, el `README-front-<tema>.md` de tu carpeta de trabajo. Dime las rutas de lo que escribiste."]
+          : current.kind === "pruebas"
+            ? ["Son **pruebas**: córrelas de punta a punta (no solo unitarias) y pega su salida real. Si algo falla, corrígelo aquí y repítelas; si lo que falla no es de esta subtarea, dilo y sigue."]
+            : [`Haz **solo esta subtarea**: rama nueva desde \`main\` (o la que ya abriste para esta petición), el cambio más simple que la cumple, y sus pruebas con la salida real. No te adelantes a las siguientes.`];
+  return [
+    head,
+    first ? "El propietario ya aprobó el plan y la petición está «En curso»." : "Sigue sobre lo que ya hiciste en esta conversación.",
+    ...(plan && first ? ["", "El plan aprobado:", "<<<PLAN", plan.trim(), "PLAN>>>"] : []),
+    "",
+    ...list,
+    "",
+    ...what,
+    ...(last
+      ? ["", "Es la **última subtarea**: al terminarla entregas el trabajo completo, en este orden:", executionSteps(issueId, author, commentTool)]
+      : ["", `Cuando termines, dime en tres líneas —**Hecho** (con la evidencia), **Sigue** (la subtarea ${current.n + 1}) y **Pendiente**, si quedó algo— y cierra con \`Etapa: PASO\`. No me preguntes nada: la siguiente empieza cuando el vigilante te avise.`]),
+    "",
+    evidenceRules(),
+    "",
+    ...rules,
+    last ? "Cierra con `Etapa: EJECUTADO` (o `Etapa: BLOQUEADO` con lo que falta, en una línea)." : "Si no puedes terminarla, cierra con `Etapa: BLOQUEADO` y lo que falta, en una línea.",
+  ].join("\n");
+}
+
+export const stepKindLabel = (kind: PlanStep["kind"]) => KIND_LABEL[kind];
+
+/**
+ * Un plan que espera aprobación y no trae sus subtareas (se presentó con el formato anterior, o
+ * el agente omitió el bloque): se le pide una vez que lo vuelva a presentar completo, sin rehacer
+ * el análisis.
+ */
+export function planFormatPrompt(issueId: number | string, occupancy: string) {
+  return [
+    `Aviso del vigilante: el plan de #${issueId} que espera mi aprobación no trae sus subtareas ni dónde entra en mi agenda (${DECISION_STEPS}). **No rehagas el análisis ni implementes nada**: vuelve a presentar el mismo plan con este formato, tal cual y corto.`,
+    PLAN_SUMMARY,
+    "",
+    PLAN_STEPS,
+    PLAN_FIELDS,
+    PLAN_STEP_RULES,
+    "",
+    occupancy,
+    "",
+    `Después pregúntame «¿Apruebo el plan?» y cierra con \`Etapa: PLAN\`. ${ASK_RULE}`,
+  ].join("\n");
+}
+
 /** Comentario nuevo en una incidencia que ya trabajamos: se atiende sobre la misma conversación. */
 export function clarifyRules(issueId: number | string, commentTool: string) {
   return [
@@ -286,7 +412,7 @@ export function clarifyRules(issueId: number | string, commentTool: string) {
     "1. Di en una línea qué piden: aclarar algo, un dato, que algo no quedó bien, o trabajo nuevo. Si no piden nada —un «gracias», un «ok», un acuse—, dilo en una línea y cierra con `Etapa: SIN RESPUESTA`: sin vista previa y sin trabajo. No se responde por responder.",
     "2. Busca la respuesta en lo que ya hay: esta conversación, la documentación de esta incidencia en el Brain y el estado real (código desplegado, datos, logs). Comprueba lo necesario para contestar sin inventar.",
     `3. Si solo hay que aclarar: deja la respuesta como vista previa (\`python3 ${commentTool} ${issueId} --notas-archivo <archivo> --vista-previa\`), muéstrame el texto y cierra con \`Etapa: RESPUESTA\`. Entra el supervisor.`,
-    "4. Si de verdad es trabajo nuevo: no implementes. Preséntame el plan con su resumen completo (en una frase, qué pidieron, qué cambiamos nosotros, servicios afectados, por qué es necesario, si se puede, tamaño del cambio, tiempo estimado en horas y dependencia frontal), pregúntame «¿Apruebo el plan?» y cierra con `Etapa: PLAN`. Aprobado, espera el aviso de que empezó tu bloque para ejecutarlo.",
+    "4. Si de verdad es trabajo nuevo: no implementes. Preséntame el plan con su resumen completo (en una frase, qué pidieron, qué cambiamos nosotros, servicios afectados, por qué es necesario, si se puede, tamaño del cambio, tiempo estimado en horas humanas, días, orden en la agenda y dependencia frontal) y su bloque **Subtareas** (`N. <Tipo>: <qué> — <horas> h`; `**Subtareas:** ninguna` si es menos de una hora), pregúntame «¿Apruebo el plan?» y cierra con `Etapa: PLAN`. Aprobado, espera el aviso de que empezó tu bloque para ejecutarlo.",
     ASK_RULE,
     "No publiques en Redmine ni cambies el estado: lo hace el vigilante cuando yo finalice.",
     "",
@@ -299,6 +425,7 @@ const WATCHER_PREFIXES = [
   "Nueva tarea asignada en Redmine",
   "Actividad nueva en Redmine",
   "Comentario nuevo en Redmine",
+  "Mención en Redmine",
   "El alcance de #",
   "Validación independiente",
   "Supervisión independiente",
@@ -563,10 +690,12 @@ export function extractPlanSummary(text: string): string | undefined {
       if (out.length) break;
       continue;
     }
+    // El bloque de subtareas va aparte (steps.ts): el resumen termina donde empieza.
+    if (/^\s*(?:[-•>]\s*)?subtareas\b/i.test(clean(line))) break;
     out.push(line.trimEnd());
-    if (out.length >= 12) break;
+    if (out.length >= 30) break;
   }
-  return out.length ? out.join("\n").slice(0, 2000) : undefined;
+  return out.length ? out.join("\n").slice(0, 4000) : undefined;
 }
 
 /** Texto normalizado de un comentario, igual que lo guarda bin/redmine_comentar.py: de ahí sale su huella. */

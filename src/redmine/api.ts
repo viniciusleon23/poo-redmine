@@ -85,7 +85,7 @@ export function createRedmine(config: RedmineConfig) {
     base,
     issueUrl: (id: number | string) => `${base}/issues/${id}`,
 
-    me: () => get<{ user: { id: number; login: string } }>("/users/current.json").then((r) => r.user),
+    me: () => get<{ user: { id: number; login: string; firstname?: string; lastname?: string } }>("/users/current.json").then((r) => r.user),
 
     async statuses(): Promise<Status[]> {
       statuses ??= (await get<{ issue_statuses: Status[] }>("/issue_statuses.json")).issue_statuses;
@@ -109,6 +109,22 @@ export function createRedmine(config: RedmineConfig) {
         out.push(...page.issues);
         if (out.length >= page.total_count || page.issues.length === 0) return out;
       }
+    },
+
+    /**
+     * Incidencias visibles para la cuenta (de cualquier persona y en cualquier estado) que se
+     * movieron desde `since` (ISO en UTC): de ahí salen las menciones. Tope de `max`.
+     */
+    async updatedSince(since: string, max = 300): Promise<Issue[]> {
+      const out: Issue[] = [];
+      for (let offset = 0; out.length < max; offset += 100) {
+        const page = await get<{ issues: Issue[]; total_count: number }>(
+          `/issues.json?status_id=*&updated_on=${encodeURIComponent(`>=${since}`)}&sort=updated_on:asc&limit=100&offset=${offset}`,
+        );
+        out.push(...page.issues);
+        if (out.length >= page.total_count || page.issues.length === 0) break;
+      }
+      return out.slice(0, max);
     },
 
     /** Una incidencia sin movimientos: la tarea original de una subtarea. */
@@ -146,7 +162,10 @@ export function createRedmine(config: RedmineConfig) {
     },
 
     /** Subtarea de `parent`, en su mismo proyecto y con su prioridad. Devuelve la incidencia creada. */
-    async createSubtask(parent: Issue, input: { subject: string; description: string; assigneeId?: number; trackerId?: number }): Promise<Issue> {
+    async createSubtask(
+      parent: Issue,
+      input: { subject: string; description: string; assigneeId?: number; trackerId?: number; estimatedHours?: number; startDate?: string; dueDate?: string },
+    ): Promise<Issue> {
       const created = await write<{ issue: Issue }>("POST", "/issues.json", {
         issue: {
           project_id: parent.project.id,
@@ -156,6 +175,9 @@ export function createRedmine(config: RedmineConfig) {
           subject: input.subject.slice(0, 250),
           description: input.description,
           ...(input.assigneeId ? { assigned_to_id: input.assigneeId } : {}),
+          ...(input.estimatedHours ? { estimated_hours: input.estimatedHours } : {}),
+          ...(input.startDate ? { start_date: input.startDate } : {}),
+          ...(input.dueDate ? { due_date: input.dueDate } : {}),
         },
       });
       if (!created?.issue) throw new RedmineError(502, "Redmine aceptó la subtarea pero no devolvió la incidencia creada.");

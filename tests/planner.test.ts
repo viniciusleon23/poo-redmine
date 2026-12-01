@@ -20,7 +20,7 @@ const hm = (t: number) => {
 const spans = (list: { start: number; end: number }[]) => list.map((s) => `${hm(s.start)}–${hm(s.end)}`);
 
 /** Una agenda simulada: comida de 15 a 16, festivo el lunes 16, y lo que se vaya apartando. */
-function scene(startAt = at(14, 17)) {
+function scene(startAt = at(14, 17), opts: { tiedBlocks?: boolean; managerLock?: boolean } = {}) {
   let clock = startAt;
   let ids = 100;
   const bloques: Bloque[] = [];
@@ -113,6 +113,8 @@ function scene(startAt = at(14, 17)) {
     quitarBloque: async (id) => {
       const b = bloques.find((x) => x.id === id && x.activo);
       if (!b) throw new AgendaError(404, "bloque_no_encontrado", "No existe.");
+      // Como la agenda real: el tiempo ligado a una petición no se suelta por la API.
+      if (opts.managerLock && b.redmine_id) throw new AgendaError(403, "requiere_gerente", "Es tiempo apartado para una petición: se libera desde la agenda con aprobación del gerente.");
       b.activo = false;
       calls.push(`quitar ${id}`);
     },
@@ -130,6 +132,7 @@ function scene(startAt = at(14, 17)) {
     log: (l) => logs.push(l),
     uuid: () => `${String(n++).padStart(8, "0")}-x`,
     issueUrl: (id) => `http://redmine/issues/${id}`,
+    tiedBlocks: opts.tiedBlocks,
   });
   return {
     planner, state, bloques, sesiones, calls, logs, extra,
@@ -419,4 +422,117 @@ test("reservar tiempo: un choque se dice y no se crea; solo es tiempo apartado; 
   await assert.rejects(() => s.planner.reserve({ title: "x", start: at(14, 9), end: at(14, 10), people: [], create: false }), PlanError);
   assert.equal(hm((await s.planner.firstFree([], "2026-11-17", 60))!), "17 09:00");
   assert.equal(hm((await s.planner.firstFree([DANIEL.email], "2026-11-18", 120))!), "18 12:30");
+});
+
+// ---------- subtareas, cola y recorrido (30/11/2026) ----------
+
+const GIGDEM = { name: "Gigdem", email: "gigdem.galvan@capnet.com.mx" };
+const titles = (list: { stepTitle?: string; start: number; end: number }[]) => list.map((a) => `${a.stepTitle} ${hm(a.start)}–${hm(a.end).slice(3)}`);
+
+test("un plan con subtareas aparta un bloque por subtarea, en orden, y la junta va como sesión con esa persona", async () => {
+  const s = scene(at(14, 17), { tiedBlocks: false });
+  const placed = await s.planner.schedulePlan({
+    ...issue(39200),
+    items: [
+      { step: 1, title: "Ejecución: perfil express", minutes: 120 },
+      { step: 2, title: "Pruebas: punta a punta", minutes: 90 },
+      { step: 3, title: "Documentación: contrato", minutes: 60 },
+      { step: 4, title: "Junta con Gigdem: revisión del contrato", minutes: 60, person: GIGDEM, detail: "revisión del contrato" },
+    ],
+  });
+  assert.deepEqual(titles(placed.created), [
+    "Ejecución: perfil express 17 09:00–11:00",
+    "Pruebas: punta a punta 17 11:00–12:30",
+    "Documentación: contrato 17 12:30–13:30",
+    "Junta con Gigdem: revisión del contrato 17 13:30–14:30",
+  ]);
+  // En la agenda: tres bloques libres con el nombre de la subtarea y su enlace, y una sesión con Gigdem.
+  assert.deepEqual(s.bloques.map((b) => [b.titulo, b.redmine_id, b.enlace]), [
+    ["#39200 · Ejecución: perfil express", null, "http://redmine/issues/39200"],
+    ["#39200 · Pruebas: punta a punta", null, "http://redmine/issues/39200"],
+    ["#39200 · Documentación: contrato", null, "http://redmine/issues/39200"],
+  ]);
+  assert.equal(s.sesiones.length, 1);
+  assert.equal(s.sesiones[0]!.titulo, "#39200 · Junta con Gigdem: revisión del contrato");
+  assert.deepEqual(s.sesiones[0]!.asistentes.map((a) => a.correo), [ME, GIGDEM.email]);
+  // Cada subtarea tiene su ventana, y la junta cuenta como tiempo del plan.
+  assert.deepEqual([...s.planner.stepWindows(39200).entries()].map(([n, w]) => `${n} ${hm(w.start)}–${hm(w.end).slice(3)}`), ["1 17 09:00–11:00", "2 17 11:00–12:30", "3 17 12:30–13:30", "4 17 13:30–14:30"]);
+  assert.deepEqual(s.planner.workPlan(39200), { minutes: 330, start: at(17, 9), end: at(17, 14, 30) });
+  assert.equal(s.planner.gate(39200).until, at(17, 14, 30));
+  const view = s.planner.view(at(17, 0), at(18, 0));
+  assert.deepEqual(view.map((v) => [v.title, v.step]), [
+    ["#39200 · Ejecución: perfil express", 1],
+    ["#39200 · Pruebas: punta a punta", 2],
+    ["#39200 · Documentación: contrato", 3],
+    ["#39200 · Junta con Gigdem: revisión del contrato", 4],
+  ]);
+});
+
+test("una subtarea larga se parte entre días y la junta espera a que la otra persona esté libre", async () => {
+  const s = scene(at(14, 17), { tiedBlocks: false });
+  // Gigdem está ocupada todo el martes 17 y el miércoles 18 por la mañana.
+  s.extra[GIGDEM.email] = [{ tipo: "ausencia", inicio: isoZoned(at(17, 0), MX), fin: isoZoned(at(18, 12), MX) }];
+  const placed = await s.planner.schedulePlan({
+    ...issue(39201),
+    items: [
+      { step: 1, title: "Ejecución: cadena express", minutes: 600 },
+      { step: 2, title: "Junta con Gigdem: validar Gherkin", minutes: 90, person: GIGDEM },
+    ],
+  });
+  assert.deepEqual(titles(placed.created), [
+    "Ejecución: cadena express 17 09:00–15:00",
+    "Ejecución: cadena express 17 16:00–18:00",
+    "Ejecución: cadena express 18 09:00–11:00",
+    "Junta con Gigdem: validar Gherkin 18 12:00–13:30",
+  ]);
+  assert.equal(placed.created[0]!.parts, 3);
+});
+
+test("una petición nueva entra antes de otra: lo que sigue se recorre, en orden, aquí y en la agenda", async () => {
+  const s = scene(at(14, 17), { tiedBlocks: false });
+  // Tres para el martes: A 9–11, B 11–13, C 13–15.
+  await s.planner.schedulePlan({ ...issue(1), items: [{ step: 1, title: "Ejecución: A", minutes: 120 }] });
+  await s.planner.schedulePlan({ ...issue(2), items: [{ step: 1, title: "Ejecución: B", minutes: 120 }] });
+  await s.planner.schedulePlan({ ...issue(3), items: [{ step: 1, title: "Ejecución: C", minutes: 120 }] });
+  assert.deepEqual(s.planner.queue().map((q) => `${q.issueId} ${hm(q.start)}–${hm(q.end).slice(3)}`), ["1 17 09:00–11:00", "2 17 11:00–13:00", "3 17 13:00–15:00"]);
+  // Llega una de una hora y va en medio: antes de la 2.
+  const placed = await s.planner.schedulePlan({ ...issue(4, "Alto"), items: [{ step: 1, title: "Ejecución: urgente", minutes: 60 }], before: 2 });
+  assert.deepEqual(titles(placed.created), ["Ejecución: urgente 17 11:00–12:00"]);
+  assert.deepEqual(placed.moved.map((m) => `${m.activity.issueId} ${hm(m.from.start)}→${hm(m.activity.start)}`), ["2 17 11:00→17 12:00", "3 17 13:00→17 16:00"]);
+  // A C ya no le alcanza el hueco antes de la comida (15–16): pasa entera a después, sin partirse.
+  assert.deepEqual(s.planner.queue().map((q) => `${q.issueId} ${hm(q.start)}–${hm(q.end).slice(3)}`), ["1 17 09:00–11:00", "4 17 11:00–12:00", "2 17 12:00–14:00", "3 17 16:00–18:00"]);
+  // La agenda dice lo mismo: nada encimado y cada bloque en su lugar nuevo.
+  const live = s.bloques.filter((b) => b.activo).map((b) => `${b.titulo} ${hm(Date.parse(b.inicio))}`).sort((a, b) => a.slice(-8).localeCompare(b.slice(-8)));
+  assert.deepEqual(live, ["#1 · Ejecución: A 17 09:00", "#4 · Ejecución: urgente 17 11:00", "#2 · Ejecución: B 17 12:00", "#3 · Ejecución: C 17 16:00"]);
+  assert.match(s.logs.join("\n"), /#4: entra antes de #2; se recorren 2 tramo\(s\) de #2, #3/);
+  assert.equal(s.state.activities.find((a) => a.issueId === 2)!.note, "recorrida por #4");
+});
+
+test("lo que ya empezó o está ligado a la petición no se recorre: la nueva va en el primer hueco y se dice por qué", async () => {
+  const s = scene(at(14, 17), { tiedBlocks: true, managerLock: true });
+  await s.planner.scheduleWork({ ...issue(10), minutes: 240 }); // martes 9–13, ligado a la petición
+  const placed = await s.planner.schedulePlan({ ...issue(11), items: [{ step: 1, title: "Ejecución: nueva", minutes: 60 }], before: 10 });
+  assert.deepEqual(titles(placed.created), ["Ejecución: nueva 17 13:00–14:00"]);
+  assert.equal(placed.moved.length, 0);
+  assert.match(placed.notes.join(" "), /#10 no se puede recorrer/);
+  // Y un plan reaprobado no puede soltar ese tiempo: se dice, no se disfraza.
+  await assert.rejects(s.planner.scheduleWork({ ...issue(10), minutes: 300 }), (err: unknown) => err instanceof PlanError && /aprobación del gerente/.test(err.message));
+});
+
+test("«va antes»: una petición ya apartada se adelanta a otra y lo demás se recorre; las juntas no se mueven", async () => {
+  const s = scene(at(14, 17), { tiedBlocks: false });
+  await s.planner.schedulePlan({ ...issue(21), items: [{ step: 1, title: "Ejecución: larga", minutes: 240 }] }); // 9–13
+  await s.planner.schedulePlan({
+    ...issue(22),
+    items: [
+      { step: 1, title: "Ejecución: corta", minutes: 60 }, // 13–14
+      { step: 2, title: "Junta con Gigdem: revisión", minutes: 60, person: GIGDEM }, // 14–15
+    ],
+  });
+  const placed = await s.planner.prioritize(22, 21);
+  assert.deepEqual(titles(placed.created), ["Ejecución: corta 17 09:00–10:00"]);
+  assert.deepEqual(placed.moved.map((m) => `${m.activity.issueId} ${hm(m.activity.start)}–${hm(m.activity.end).slice(3)}`), ["21 17 10:00–14:00"]);
+  assert.equal(s.sesiones.filter((x) => x.estado === "activa").length, 1, "la junta con Gigdem sigue donde estaba");
+  assert.deepEqual([...s.planner.stepWindows(22).entries()].map(([n, w]) => `${n} ${hm(w.start)}`).sort(), ["1 17 09:00", "2 17 14:00"]);
+  await assert.rejects(s.planner.prioritize(99, 21), (err: unknown) => err instanceof PlanError && err.code === "no_movible");
 });

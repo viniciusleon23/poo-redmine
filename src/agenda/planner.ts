@@ -7,6 +7,10 @@
  *  - Dependencia con el frontal → sesión con esa persona, cuando los dos están libres.
  *  - Mover una actividad aquí la mueve en la agenda; moverla o quitarla en la agenda se
  *    refleja aquí en el siguiente sondeo (`sync`).
+ *  - Un plan con subtareas aparta **un bloque por subtarea**, en orden (las juntas, como sesión
+ *    con esa persona). Una petición puede entrar **antes de otra**: lo que sigue se recorre.
+ *    Solo se recorre lo que la agenda deja soltar por la API (bloques libres con su enlace a la
+ *    petición); un bloque ligado a la petición solo lo libera el gerente desde la agenda.
  *
  * Sin red ni reloj propios: todo entra por `deps` (tests/planner.test.ts).
  */
@@ -36,6 +40,9 @@ export interface Activity {
   /** Tramo 1 de 2, cuando el tiempo se partió. */
   part: number;
   parts: number;
+  /** Subtarea del plan a la que pertenece (su número) y su nombre; sin ellos, el trabajo va de un tirón. */
+  step?: number;
+  stepTitle?: string;
   /** Con quién es la sesión. */
   with?: Person[];
   remote?: { type: "bloque"; id: number; libre: boolean } | { type: "sesion"; id: string };
@@ -82,6 +89,40 @@ export interface PlannerDeps {
   horizonDays?: number;
   /** Margen entre «ahora» y el primer inicio posible. */
   leadMinutes?: number;
+  /**
+   * `true`: el trabajo sin subtareas se aparta ligado a la petición (la agenda no deja soltarlo
+   * por la API). `false`: todo va como bloque libre con su enlace, para poder recorrerlo.
+   */
+  tiedBlocks?: boolean;
+}
+
+/** Una subtarea por apartar: tiempo propio, o junta con `person`. */
+export interface PlanItem {
+  step?: number;
+  title?: string;
+  minutes: number;
+  person?: Person;
+  /** De qué va la junta (descripción de la sesión). */
+  detail?: string;
+}
+
+/** Lo que quedó tras apartar un plan: lo nuevo, lo que se recorrió y lo que no se pudo recorrer. */
+export interface Placement {
+  created: Activity[];
+  moved: { activity: Activity; from: Interval }[];
+  notes: string[];
+}
+
+/** Trabajo apartado de una petición, para decir cómo está la cola. */
+export interface QueueEntry {
+  issueId: number;
+  subject: string;
+  priority: string;
+  minutes: number;
+  start: number;
+  end: number;
+  /** Lo que aún no empieza y la agenda deja recorrer. */
+  movableMinutes: number;
 }
 
 /** Elemento de la vista: una actividad de Poo o algo que ya estaba en la agenda. */
@@ -100,6 +141,9 @@ export interface AgendaItem {
   priority?: string;
   part?: number;
   parts?: number;
+  /** Subtarea del plan (número y nombre). */
+  step?: number;
+  stepTitle?: string;
   with?: string[];
   organizer?: string;
   movable: boolean;
@@ -129,6 +173,10 @@ const ms = (iso: string) => Date.parse(iso);
 const busyOf = (ocupado: Ocupado[]): Interval[] => ocupado.map((o) => ({ start: ms(o.inicio), end: ms(o.fin) }));
 const sameSpan = (a: Interval, b: Interval) => Math.abs(a.start - b.start) < MINUTE && Math.abs(a.end - b.end) < MINUTE;
 const tag = (a: Pick<Activity, "issueId" | "title" | "subject">) => (a.issueId ? `#${a.issueId}` : `reserva «${(a.title ?? a.subject).slice(0, 40)}»`);
+/** Lo que cuenta como tiempo del plan de una petición: su trabajo y las juntas que son subtareas. */
+const planned = (a: Activity) => a.kind === "trabajo" || (a.kind === "sesion" && a.step !== undefined && a.issueId > 0);
+/** Lo que se puede recorrer: tiempo propio sin empezar que la agenda deja soltar por la API. */
+const shiftable = (a: Activity, now: number) => a.kind === "trabajo" && a.state === "planificada" && a.start > now && a.remote?.type === "bloque" && a.remote.libre;
 
 export function createPlanner(deps: PlannerDeps) {
   const { agenda, week, state, log } = deps;
@@ -166,7 +214,7 @@ export function createPlanner(deps: PlannerDeps) {
   }
 
   /** Aparta un tramo: ligado a la petición si la agenda lo permite; si no, bloque libre con su enlace. */
-  async function block(a: Pick<Activity, "id" | "issueId" | "subject" | "title">, span: Interval, libre: boolean) {
+  async function block(a: Pick<Activity, "id" | "issueId" | "subject" | "title" | "stepTitle">, span: Interval, libre: boolean) {
     const minutes = Math.round((span.end - span.start) / MINUTE);
     if (!a.issueId) {
       const b = await agenda.apartarLibre({ titulo: (a.title ?? a.subject).slice(0, 120), inicio: iso(span.start), duracion_minutos: minutes, referencia: `poo-${a.id}` });
@@ -184,7 +232,7 @@ export function createPlanner(deps: PlannerDeps) {
       }
     }
     const b = await agenda.apartarLibre({
-      titulo: `#${a.issueId} ${a.subject}`.slice(0, 120),
+      titulo: (a.stepTitle ? `#${a.issueId} · ${a.stepTitle}` : `#${a.issueId} ${a.subject}`).slice(0, 120),
       inicio: iso(span.start),
       duracion_minutos: minutes,
       enlace: deps.issueUrl(a.issueId),
@@ -200,6 +248,155 @@ export function createPlanner(deps: PlannerDeps) {
         ? new PlanError(err.status === 409 ? "ocupado" : "agenda", err.message, err.conflictos)
         : new PlanError("agenda", err instanceof Error ? err.message : String(err));
 
+  type Want = { minutes: number; emails: string[]; session: boolean; whole?: boolean };
+
+  /**
+   * Reparte en orden: cada elemento empieza donde terminó el anterior (o después), en los huecos
+   * libres de quienes participan. Devuelve los tramos de cada uno, o nada si no caben.
+   */
+  async function layout(wants: Want[], from: number, ignore: Interval[]): Promise<Interval[][] | undefined> {
+    const emails = [...new Set([agenda.user, ...wants.flatMap((w) => w.emails)])];
+    const to = from + horizon * 86_400_000;
+    const people = await agenda.disponibilidad(emails, iso(from), iso(to));
+    const busyBy = new Map(people.map((p) => [p.correo, busyOf(p.ocupado).filter((b) => !ignore.some((i) => sameSpan(i, b)))]));
+    const windows = workWindows(from, to, week);
+    const used: Interval[] = [];
+    const out: Interval[][] = [];
+    let cursor = from;
+    for (const want of wants) {
+      const busy = [agenda.user, ...want.emails].flatMap((e) => busyBy.get(e) ?? []);
+      const gaps = subtract(windows, [...busy, ...used, { start: from - 1, end: cursor }]);
+      const spans = want.session
+        ? allocate(gaps, want.minutes, { step: STEP, minChunk: Math.min(60, want.minutes), maxChunk: 120, sizes: SESSION_MINUTES.filter((x) => x >= STEP) })
+        : allocate(gaps, want.minutes, want.whole ? { step: STEP, minChunk: want.minutes, maxChunk: want.minutes } : { step: STEP, minChunk: Math.min(60, want.minutes), maxChunk: 480 });
+      if (!spans) return undefined;
+      out.push(spans);
+      used.push(...spans);
+      cursor = Math.max(cursor, ...spans.map((x) => x.end));
+    }
+    return out;
+  }
+
+  /** Aparta `items` para la petición, en orden; con `before`, antes del trabajo de esa otra petición, que se recorre. */
+  async function place(input: { issueId: number; subject: string; priority: string; taskId?: string; items: PlanItem[]; before?: number; replace?: boolean }): Promise<Placement> {
+    const now = deps.now();
+    const notes: string[] = [];
+    const items = input.items.map((i) => ({ ...i, minutes: Math.max(STEP, Math.ceil(i.minutes / STEP) * STEP) }));
+    const total = items.reduce((n, i) => n + i.minutes, 0);
+    try {
+      if (input.replace !== false)
+        for (const old of state.activities.filter((a) => a.issueId === input.issueId && planned(a) && a.state === "planificada")) {
+          await removeRemote(old);
+          old.state = "cancelada";
+          old.note = "sustituida por un plan nuevo";
+          touch(old);
+        }
+      // Lo que se recorre: desde el primer tramo recorrible de la petición `before`, todo lo que va después.
+      let displaced: Activity[] = [];
+      if (input.before !== undefined && input.before !== input.issueId) {
+        const anchor = state.activities.filter((a) => a.issueId === input.before && shiftable(a, now)).sort((a, b) => a.start - b.start)[0];
+        if (!anchor) {
+          const fixed = state.activities.some((a) => a.issueId === input.before && planned(a) && active(a));
+          notes.push(fixed ? `#${input.before} no se puede recorrer (ya empezó o su tiempo está ligado a la petición en la agenda): #${input.issueId} va en el primer hueco libre` : `#${input.before} no tiene tiempo apartado: #${input.issueId} va en el primer hueco libre`);
+        } else {
+          displaced = state.activities.filter((a) => a.issueId !== input.issueId && shiftable(a, now) && a.start >= anchor.start).sort((a, b) => a.start - b.start || a.end - b.end);
+          const stuck = state.activities.filter((a) => a.issueId !== input.issueId && planned(a) && active(a) && a.start >= anchor.start && !displaced.includes(a));
+          for (const id of new Set(stuck.filter((a) => a.kind === "trabajo").map((a) => a.issueId))) notes.push(`el tiempo de #${id} está ligado a la petición en la agenda y no se recorre (lo libera el gerente)`);
+        }
+      }
+      const from = displaced.length ? Math.max(earliest(), displaced[0]!.start) : earliest();
+      const wants: Want[] = [
+        ...items.map((i) => ({ minutes: i.minutes, emails: i.person ? [i.person.email] : [], session: Boolean(i.person) })),
+        ...displaced.map((a) => ({ minutes: Math.round((a.end - a.start) / MINUTE), emails: [], session: false, whole: true })),
+      ];
+      const spans = await layout(wants, from, displaced.map((a) => ({ start: a.start, end: a.end })));
+      if (!spans) throw new PlanError("sin_hueco", `No hay ${total} minutos libres en tu agenda en los próximos ${horizon} días${displaced.length ? " recorriendo lo demás" : ""}.`);
+
+      // 1. Se sueltan los bloques que se recorren; 2. entra lo nuevo; 3. lo recorrido vuelve en su lugar nuevo.
+      const previous = displaced.map((a) => ({ a, span: { start: a.start, end: a.end }, remote: a.remote }));
+      for (const { a } of previous) await removeRemote(a);
+      const created: Activity[] = [];
+      try {
+        let libre = !(deps.tiedBlocks ?? true);
+        for (const [index, item] of items.entries()) {
+          const parts = spans[index]!;
+          for (const [i, span] of parts.entries()) {
+            const a: Activity = {
+              id: `act_${deps.uuid().slice(0, 8)}`,
+              kind: item.person ? "sesion" : "trabajo",
+              issueId: input.issueId,
+              subject: input.subject,
+              priority: input.priority,
+              taskId: input.taskId,
+              start: span.start,
+              end: span.end,
+              part: i + 1,
+              parts: parts.length,
+              ...(item.step !== undefined ? { step: item.step, stepTitle: item.title } : {}),
+              ...(item.person ? { with: [item.person] } : {}),
+              state: "planificada",
+              createdAt: deps.now(),
+              updatedAt: deps.now(),
+            };
+            if (item.person) {
+              const sesion = await agenda.crearSesion({
+                titulo: `#${input.issueId} · ${item.title ?? `Junta: ${input.subject}`}`.slice(0, 120),
+                descripcion: [item.detail?.trim() || item.title || input.subject, deps.issueUrl(input.issueId), parts.length > 1 ? `Parte ${i + 1} de ${parts.length}.` : ""].filter(Boolean).join("\n"),
+                inicio: iso(span.start),
+                duracion_minutos: Math.round((span.end - span.start) / MINUTE),
+                invitados: [item.person.email],
+              });
+              a.remote = { type: "sesion", id: sesion.id };
+            } else {
+              // Una subtarea va siempre como bloque libre con su nombre: es lo que se puede recorrer.
+              a.remote = await block(a, span, libre || item.step !== undefined);
+              libre = libre || (a.remote.type === "bloque" && a.remote.libre);
+            }
+            state.activities.push(a);
+            created.push(a);
+            deps.save();
+          }
+        }
+      } catch (err) {
+        // No entró completo: se quita lo que alcanzó a apartarse y lo recorrido vuelve a donde estaba.
+        for (const a of created) {
+          await removeRemote(a).catch(() => undefined);
+          a.state = "cancelada";
+          a.note = "no se pudo apartar el plan completo";
+          touch(a);
+        }
+        for (const { a, span } of previous) {
+          a.remote = await block(a, span, true).catch(() => undefined);
+          if (!a.remote) a.note = "no se pudo reponer en la agenda; vuelve a moverla";
+        }
+        throw err;
+      }
+      const moved: Placement["moved"] = [];
+      for (const [i, { a, span }] of previous.entries()) {
+        const next = spans[items.length + i]![0]!;
+        try {
+          a.remote = await block(a, next, true);
+          a.start = next.start;
+          a.end = next.end;
+          a.note = `recorrida por #${input.issueId}`;
+          moved.push({ activity: a, from: span });
+        } catch (err) {
+          a.remote = await block(a, span, true).catch(() => undefined);
+          a.note = a.remote ? "no se pudo recorrer; sigue en su horario" : "no se pudo reponer en la agenda; vuelve a moverla";
+          notes.push(`${tag(a)}: no pude recorrer un tramo (${err instanceof Error ? err.message : err})`);
+        }
+        touch(a);
+      }
+      delete state.released[String(input.issueId)];
+      deps.save();
+      if (moved.length) log(`#${input.issueId}: entra antes de #${input.before}; se recorren ${moved.length} tramo(s) de ${[...new Set(moved.map((m) => `#${m.activity.issueId}`))].join(", ")}`);
+      return { created, moved, notes };
+    } catch (err) {
+      deps.save();
+      throw asPlanError(err);
+    }
+  }
+
   const planner = {
     state,
 
@@ -209,52 +406,75 @@ export function createPlanner(deps: PlannerDeps) {
      * Aparta `minutes` de trabajo para la petición en los primeros huecos libres. Si ya tenía
      * tramos sin empezar, los sustituye (plan reaprobado con otro tiempo).
      */
-    scheduleWork: (input: { issueId: number; subject: string; priority: string; taskId?: string; minutes: number }) =>
-      exclusive(async () => {
-        const minutes = Math.max(STEP, Math.ceil(input.minutes / STEP) * STEP);
-        try {
-          for (const old of state.activities.filter((a) => a.issueId === input.issueId && a.kind === "trabajo" && a.state === "planificada")) {
-            await removeRemote(old);
-            old.state = "cancelada";
-            old.note = "sustituida por un plan nuevo";
-            touch(old);
-          }
-          const from = earliest();
-          const gaps = await free([agenda.user], from, from + horizon * 86_400_000);
-          const spans = allocate(gaps, minutes, { step: STEP, minChunk: 60, maxChunk: 480 });
-          if (!spans) throw new PlanError("sin_hueco", `No hay ${minutes} minutos libres en tu agenda en los próximos ${horizon} días.`);
-          const created: Activity[] = [];
-          let libre = false;
-          for (const [i, span] of spans.entries()) {
-            const a: Activity = {
-              id: `act_${deps.uuid().slice(0, 8)}`,
-              kind: "trabajo",
-              issueId: input.issueId,
-              subject: input.subject,
-              priority: input.priority,
-              taskId: input.taskId,
-              start: span.start,
-              end: span.end,
-              part: i + 1,
-              parts: spans.length,
-              state: "planificada",
-              createdAt: deps.now(),
-              updatedAt: deps.now(),
-            };
-            a.remote = await block(a, span, libre);
-            libre = a.remote.type === "bloque" && a.remote.libre;
-            state.activities.push(a);
-            created.push(a);
-            deps.save();
-          }
-          delete state.released[String(input.issueId)];
-          deps.save();
-          return created;
-        } catch (err) {
-          deps.save();
-          throw asPlanError(err);
+    scheduleWork: (input: { issueId: number; subject: string; priority: string; taskId?: string; minutes: number; before?: number }) =>
+      exclusive(async () => (await place({ ...input, items: [{ minutes: input.minutes }] })).created),
+
+    /**
+     * Aparta el plan de una petición subtarea por subtarea, en orden: tiempo propio en bloques
+     * con su nombre, juntas como sesión con esa persona. Con `before`, entra antes del trabajo de
+     * esa otra petición y lo que sigue se recorre.
+     */
+    schedulePlan: (input: { issueId: number; subject: string; priority: string; taskId?: string; items: PlanItem[]; before?: number }) => exclusive(() => place(input)),
+
+    /**
+     * «Va antes»: adelanta el trabajo sin empezar de una petición ya apartada para que quede
+     * antes del de otra; lo demás se recorre. Las juntas con otras personas no se mueven.
+     */
+    prioritize: (issueId: number, before: number) =>
+      exclusive(async (): Promise<Placement> => {
+        const now = deps.now();
+        const mine = state.activities.filter((a) => a.issueId === issueId && shiftable(a, now)).sort((a, b) => a.start - b.start);
+        if (!mine.length) throw new PlanError("no_movible", `#${issueId} no tiene tiempo sin empezar que se pueda mover (o está ligado a la petición en la agenda).`);
+        if (!state.activities.some((a) => a.issueId === before && shiftable(a, now))) throw new PlanError("no_movible", `#${before} no tiene tiempo sin empezar que se pueda recorrer.`);
+        const first = mine[0]!;
+        // Sus tramos se sueltan y vuelven a entrar como un plan nuevo, antes de la otra.
+        const items: PlanItem[] = [];
+        for (const a of mine) {
+          const last = items.at(-1);
+          const minutes = Math.round((a.end - a.start) / MINUTE);
+          if (last && last.step === a.step && last.title === a.stepTitle) last.minutes += minutes;
+          else items.push({ step: a.step, title: a.stepTitle, minutes });
         }
+        for (const a of mine) {
+          await removeRemote(a).catch((err) => {
+            throw asPlanError(err);
+          });
+          a.state = "cancelada";
+          a.note = `adelantada antes de #${before}`;
+          touch(a);
+        }
+        deps.save();
+        return place({ issueId, subject: first.subject, priority: first.priority, taskId: first.taskId, items, before, replace: false });
       }),
+
+    /** La cola de trabajo: cada petición con tiempo por delante, por orden de inicio. */
+    queue(): QueueEntry[] {
+      const now = deps.now();
+      const by = new Map<number, Activity[]>();
+      for (const a of state.activities) if (a.issueId && planned(a) && active(a) && a.end > now) by.set(a.issueId, [...(by.get(a.issueId) ?? []), a]);
+      return [...by.entries()]
+        .map(([issueId, list]) => ({
+          issueId,
+          subject: list[0]!.subject,
+          priority: list[0]!.priority,
+          minutes: list.reduce((n, a) => n + Math.round((a.end - Math.max(a.start, now)) / MINUTE), 0),
+          start: Math.min(...list.map((a) => a.start)),
+          end: Math.max(...list.map((a) => a.end)),
+          movableMinutes: list.filter((a) => shiftable(a, now)).reduce((n, a) => n + Math.round((a.end - a.start) / MINUTE), 0),
+        }))
+        .sort((a, b) => a.start - b.start);
+    },
+
+    /** Cuándo le toca a cada subtarea de la petición según sus tramos (lo no cancelado). */
+    stepWindows(issueId: number | string): Map<number, Interval> {
+      const out = new Map<number, Interval>();
+      for (const a of planner.activitiesOf(issueId)) {
+        if (a.step === undefined || a.state === "cancelada") continue;
+        const had = out.get(a.step);
+        out.set(a.step, had ? { start: Math.min(had.start, a.start), end: Math.max(had.end, a.end) } : { start: a.start, end: a.end });
+      }
+      return out;
+    },
 
     /** Sesión con alguien del frontal: tramos de hasta 2 h, cuando los dos están libres, a partir de `after`. */
     scheduleSession: (input: { issueId: number; subject: string; priority: string; taskId?: string; person: Person; minutes: number; after?: number; detail?: string }) =>
@@ -263,7 +483,7 @@ export function createPlanner(deps: PlannerDeps) {
         try {
           const from = Math.max(earliest(), input.after ?? 0);
           const gaps = await free([agenda.user, input.person.email], from, from + horizon * 86_400_000);
-          const spans = allocate(gaps, minutes, { step: STEP, minChunk: STEP, maxChunk: 120, sizes: SESSION_MINUTES.filter((s) => s >= STEP) });
+          const spans = allocate(gaps, minutes, { step: STEP, minChunk: Math.min(60, minutes), maxChunk: 120, sizes: SESSION_MINUTES.filter((s) => s >= STEP) });
           if (!spans) throw new PlanError("sin_hueco", `No hay ${minutes} minutos en común con ${input.person.name} en los próximos ${horizon} días.`);
           const created: Activity[] = [];
           for (const [i, span] of spans.entries()) {
@@ -487,7 +707,7 @@ export function createPlanner(deps: PlannerDeps) {
     /** ¿Hay que esperar para publicar el cierre? Sí mientras quede tiempo agendado y no se haya adelantado. */
     gate(issueId: number | string): { wait: boolean; until?: number } {
       if (state.released[String(issueId)]) return { wait: false };
-      const pending = planner.activitiesOf(issueId).filter((a) => a.kind === "trabajo" && active(a) && a.end > deps.now());
+      const pending = planner.activitiesOf(issueId).filter((a) => planned(a) && active(a) && a.end > deps.now());
       if (!pending.length) return { wait: false };
       return { wait: true, until: Math.max(...pending.map((a) => a.end)) };
     },
@@ -500,12 +720,12 @@ export function createPlanner(deps: PlannerDeps) {
 
     /** ¿Ya llegó la hora de empezar la petición? (primer tramo de trabajo alcanzado). */
     workStarted(issueId: number | string) {
-      return planner.activitiesOf(issueId).some((a) => a.kind === "trabajo" && a.state !== "cancelada" && a.start <= deps.now());
+      return planner.activitiesOf(issueId).some((a) => planned(a) && a.state !== "cancelada" && a.start <= deps.now());
     },
 
     /** Tiempo de trabajo agendado para la petición (lo no cancelado) y cuándo termina. */
     workPlan(issueId: number | string) {
-      const work = planner.activitiesOf(issueId).filter((a) => a.kind === "trabajo" && a.state !== "cancelada");
+      const work = planner.activitiesOf(issueId).filter((a) => planned(a) && a.state !== "cancelada");
       if (!work.length) return undefined;
       return {
         minutes: work.reduce((n, a) => n + Math.round((a.end - a.start) / MINUTE), 0),
@@ -608,7 +828,7 @@ export function createPlanner(deps: PlannerDeps) {
           id: a.id,
           source: own ? "agenda" : "poo",
           kind: a.kind === "reserva" ? "bloque" : a.kind,
-          title: own ? (a.title ?? a.subject) : a.kind === "sesion" ? `Sesión con ${(a.with ?? []).map((p) => p.name).join(" y ")} · #${a.issueId}` : `#${a.issueId} ${a.subject}`,
+          title: own ? (a.title ?? a.subject) : a.stepTitle ? `#${a.issueId} · ${a.stepTitle}` : a.kind === "sesion" ? `Sesión con ${(a.with ?? []).map((p) => p.name).join(" y ")} · #${a.issueId}` : `#${a.issueId} ${a.subject}`,
           start: a.start,
           end: a.end,
           state: a.state,
@@ -619,6 +839,8 @@ export function createPlanner(deps: PlannerDeps) {
           priority: a.priority,
           part: a.part,
           parts: a.parts,
+          step: a.step,
+          stepTitle: a.stepTitle,
           with: a.with?.map((p) => p.name),
           movable: a.state === "planificada",
           note: a.note,
