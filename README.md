@@ -182,6 +182,19 @@ en la red privada, el sondeo cada minuto hace lo mismo.
 
 Las credenciales nunca van a Git.
 
+### Orquestación de modelos (30/11)
+
+| Etapa | Variable | Modelo |
+|---|---|---|
+| Análisis y plan | `REDMINE_ANALYSIS_MODEL` | Opus 5.5 medio |
+| Validación del plan, antes de tu aprobación (un ajuste si observa) | `REDMINE_PLAN_REVIEW_MODEL` | Neon medio |
+| Ejecución | `POO_MODEL` | Devin SWE-2.1 Max |
+| Validación de la entrega | `REDMINE_REVIEW_MODEL` | Opus 5.5 medio |
+| Segunda validación, si la primera cumple | `REDMINE_REVIEW_MODEL_2` | Neon medio |
+
+El cierre solo llega al propietario si las dos validaciones de la entrega dan `CUMPLE`. Si se pide
+otro ejecutor, solo cambia `POO_MODEL`.
+
 ## Desarrollo y despliegue
 
 ```sh
