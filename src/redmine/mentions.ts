@@ -2,8 +2,9 @@
  * Menciones al propietario en comentarios de Redmine, de cualquier petición que su cuenta vea
  * (indicación del 30/11/2026: «cualquier mención que me hagan… que me avises… y tener una
  * trazabilidad»). El vigilante **no contesta**: avisa y lleva la cuenta de cuáles siguen sin
- * atender. Una mención queda atendida cuando el propietario comenta después en esa petición, o
- * cuando él la marca.
+ * atender. Una mención queda atendida cuando sale un comentario de su cuenta después en esa
+ * petición (la respuesta que Poo le propuso y él aprobó), o cuando él la marca. El propietario no
+ * entra a Redmine: ni el aviso ni la Agenda llevan enlace hacia allá.
  *
  * Puro: de una incidencia a sus menciones. Lo prueba tests/mentions.test.ts.
  */
@@ -132,10 +133,17 @@ export function mergeMentions(state: MentionState, scans: { found: Mention[]; re
   return fresh.filter((m) => m.status !== "atendida" && now - m.at < 7 * 86_400_000);
 }
 
-/** El aviso de una mención, en una línea para Discord. */
+/**
+ * El aviso de una mención para Discord. Sin enlace a Redmine: el propietario no entra ahí
+ * (lo repitió el 30/11/2026); la mención se resuelve en la Agenda, con Poo.
+ */
 export function mentionNotice(m: Mention, clock: (t: number) => string): string {
   const whose = m.mine ? "asignada a ti" : m.assignee ? `asignada a ${m.assignee}` : "sin asignar";
-  return [`🔔 Te mencionaron en Redmine · #${m.issueId} «${m.subject.slice(0, 90)}» (${whose})`, `${m.author}, ${clock(m.at)}: «${m.text}»`, m.url, m.mine ? "Poo ya la tiene en su conversación; no se publica nada sin tu decisión." : "Poo no contesta: queda en tus menciones pendientes hasta que respondas o la marques."].join("\n");
+  return [
+    `🔔 Te mencionaron · #${m.issueId} «${m.subject.slice(0, 90)}» (${whose})`,
+    `${m.author}, ${clock(m.at)}: «${m.text}»`,
+    m.mine ? "Poo ya la tiene en su conversación; no se publica nada sin tu decisión." : "Poo no contesta solo: en la Agenda, pídele que la analice (te propone la respuesta) o márcala atendida.",
+  ].join("\n");
 }
 
 /** Las que siguen esperando al propietario, de la más vieja a la más nueva. */
