@@ -44,35 +44,36 @@ test("el acuse sale de un catálogo, con el nombre, el saludo de la hora y sin r
   assert.ok(ACK_CATALOG.length >= 8);
   const first = ackComment("Hugo Pérez", { random: () => 0, hour: 9 });
   assert.equal(first.index, 0);
-  assert.equal(first.text, "Hola Hugo, trabajaré en ello. 🐼");
+  assert.equal(first.text, "Hola Hugo, lo estoy revisando.");
   // La misma tirada con la anterior ya usada cae en la siguiente frase.
   const second = ackComment("Hugo Pérez", { random: () => 0, hour: 9, last: 0 });
   assert.equal(second.index, 1);
-  assert.equal(second.text, "Hola Hugo, buen día. Ya lo tengo; lo analizo y te comento por aquí. 🐼");
+  assert.equal(second.text, "Hola Hugo, buen día. Ya lo tengo; lo reviso y te comento por aquí.");
   for (let last = 0; last < ACK_CATALOG.length; last++)
     for (const r of [0, 0.37, 0.999999]) assert.notEqual(ackComment("Ana", { random: () => r, last }).index, last);
-  // Todas las frases quedan completas: sin marcadores sueltos, con el nombre y la firma.
+  // Todas las frases quedan completas: sin marcadores sueltos, con el nombre y **sin el panda**
+  // (va solo en el comentario de cierre; indicación del propietario, 2026-11-30).
   for (let i = 0; i < ACK_CATALOG.length; i++) {
     const { text } = ackComment("Ana", { random: () => i / ACK_CATALOG.length, hour: 15 });
     assert.doesNotMatch(text, /[{}]/);
     assert.match(text, /Ana/);
-    assert.match(text, /🐼$/);
+    assert.doesNotMatch(text, /🐼/);
   }
   assert.match(ackComment("Hugo", { random: () => 3 / ACK_CATALOG.length, hour: 15 }).text, /^Buenas tardes Hugo\. /);
-  assert.equal(ackComment("", { random: () => 0, hour: 9 }).text, "Hola, trabajaré en ello. 🐼");
+  assert.equal(ackComment("", { random: () => 0, hour: 9 }).text, "Hola, lo estoy revisando.");
 });
 
 test("al pasar a «En curso» el aviso sale de su propio catálogo, también sin repetir el último", () => {
   assert.ok(START_CATALOG.length >= 6);
-  assert.equal(startComment("Catalina P.", { random: () => 0, hour: 10 }).text, "Hola Catalina, ya estoy trabajando en ello. 🐼");
-  assert.equal(startComment("Catalina P.", { random: () => 0, hour: 16, last: 0 }).text, "Hola Catalina, buenas tardes. Empiezo con esto; te aviso por aquí en cuanto quede. 🐼");
+  assert.equal(startComment("Catalina P.", { random: () => 0, hour: 10 }).text, "Hola Catalina, ya estoy trabajando en ello.");
+  assert.equal(startComment("Catalina P.", { random: () => 0, hour: 16, last: 0 }).text, "Hola Catalina, buenas tardes. Empiezo con esto; te aviso por aquí en cuanto quede.");
   for (let last = 0; last < START_CATALOG.length; last++)
     for (const r of [0, 0.5, 0.999999]) assert.notEqual(startComment("Ana", { random: () => r, last }).index, last);
   for (let i = 0; i < START_CATALOG.length; i++) {
     const { text } = startComment("Ana", { random: () => i / START_CATALOG.length, hour: 9 });
     assert.doesNotMatch(text, /[{}]/);
     assert.match(text, /Ana/);
-    assert.match(text, /🐼$/);
+    assert.doesNotMatch(text, /🐼/);
   }
   // Ninguna frase de inicio se confunde con las del acuse.
   for (const text of START_CATALOG) assert.equal((ACK_CATALOG as readonly string[]).includes(text), false);
