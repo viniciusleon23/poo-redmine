@@ -425,6 +425,7 @@ const WATCHER_PREFIXES = [
   "Nueva tarea asignada en Redmine",
   "Actividad nueva en Redmine",
   "Comentario nuevo en Redmine",
+  "Mención en Redmine",
   "El alcance de #",
   "Validación independiente",
   "Supervisión independiente",

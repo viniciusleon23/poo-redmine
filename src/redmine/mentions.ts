@@ -38,6 +38,8 @@ export interface Mention {
 export interface MentionState {
   /** Hasta cuándo ya se leyó Redmine (ISO en UTC). */
   since?: string;
+  /** Desde cuándo existe la bandeja: lo anterior se registra sin avisar. */
+  startedAt?: number;
   items: Mention[];
 }
 
