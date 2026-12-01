@@ -41,6 +41,8 @@ import {
   noticePrompt,
   parseStage,
   parseVerdict,
+  planFixPrompt,
+  planReviewPrompt,
   planDecisionFromQuestion,
   planDecisionFromText,
   publishedPrompt,
@@ -102,7 +104,13 @@ export type Linked = {
   handledAt?: number;
   lastMark?: StageMark;
   /** Supervisión en curso. */
-  review?: { startedAt: number; kind: ReviewKind; second: boolean; preview?: Approved };
+  review?: { startedAt: number; kind: ReviewKind; second: boolean; preview?: Approved; /** Qué validador está revisando: 1 (supervisor) o 2 (segundo validador). */ validator?: 1 | 2 };
+  /** Validación del plan en curso, antes de que el propietario lo apruebe. */
+  planReview?: { startedAt: number; planAt: number };
+  /** Último plan (`planAt`) que ya pasó por el validador del plan. */
+  planReviewed?: number;
+  /** Rondas de ajuste del plan pedidas por el validador en este ciclo. */
+  planFixes?: number;
   /** Pasadas del supervisor y rondas de corrección de este ciclo. */
   reviews?: number;
   fixes?: number;
@@ -203,7 +211,19 @@ export interface CycleDeps {
   save(): void;
   log(line: string): void;
   now(): number;
-  cfg: { model?: string; /** Modelo del análisis (alcance, plan y respuestas); sin él, todo va con el de trabajo. */ analysisModel?: string; reviewModel?: string; maxFixes: number; maxReviews: number; reviewTimeoutMs: number };
+  cfg: {
+    model?: string;
+    /** Modelo del análisis (alcance, plan y respuestas); sin él, todo va con el de trabajo. */
+    analysisModel?: string;
+    /** Valida el plan antes de que llegue al propietario; sin él, el plan va directo. */
+    planReviewModel?: string;
+    reviewModel?: string;
+    /** Segundo validador de la entrega: entra después del supervisor si este dio CUMPLE. */
+    secondReviewModel?: string;
+    maxFixes: number;
+    maxReviews: number;
+    reviewTimeoutMs: number;
+  };
 }
 
 export const hashOf = (notes: string) => createHash("sha256").update(normalizeNotes(notes)).digest("hex");
@@ -273,6 +293,7 @@ const WAITS_STEP: ReadonlySet<StageMark | undefined> = new Set<StageMark | undef
 export function resetCycle(linked: Linked) {
   linked.reviews = 0;
   linked.fixes = 0;
+  linked.planFixes = 0;
   linked.nudged = false;
 }
 
@@ -435,7 +456,7 @@ export function createCycle(deps: CycleDeps) {
     }
     // Un cierre en espera se revisa en cada sondeo, pero sin pedir el historial hasta que toque publicar.
     const holdReady = Boolean(linked.hold) && !deps.publishGate?.(issueId).wait;
-    const waiting = Boolean(linked.review || linked.pending || linked.outbox?.length || holdReady || kickReady(issueId, linked) || (linked.scheduleRetry && unscheduled(linked)));
+    const waiting = Boolean(linked.review || linked.planReview || linked.pending || linked.outbox?.length || holdReady || kickReady(issueId, linked) || (linked.scheduleRetry && unscheduled(linked)));
     if (!waiting && linked.seenActivity === seen.signature) return;
     const snap = await deps.task(taskId);
     if (isBusy(snap.task.status)) return;
@@ -449,6 +470,18 @@ export function createCycle(deps: CycleDeps) {
       if (!done && deps.now() - review.startedAt < cfg.reviewTimeoutMs) return;
       const verdict = done ? parseVerdict(answers.map(textOf).join("\n")) : undefined;
       const next = afterReview(verdict, linked.fixes ?? 0, cfg.maxFixes);
+      // Cumple para el supervisor: entra el segundo validador antes de llegar al cierre.
+      if (next === "close" && cfg.secondReviewModel && review.validator !== 2) {
+        const request = await deps.request(issueId, linked);
+        await deps.setModel(taskId, cfg.secondReviewModel);
+        const startedAt = deps.now();
+        await deps.send(taskId, reviewPrompt({ issueId, kind: review.kind, request, plan: review.kind === "trabajo" ? linked.plan : undefined, preview: review.preview, second: review.second, validator: 2 }));
+        linked.review = { ...review, startedAt, validator: 2 };
+        linked.handledAt = deps.now();
+        save();
+        log(`#${issueId}: supervisión 1 cumple → segunda validación con ${cfg.secondReviewModel}`);
+        return;
+      }
       const timing = deps.closeTiming?.(issueId);
       if (next === "close") {
         linked.approved = review.preview;
@@ -465,7 +498,30 @@ export function createCycle(deps: CycleDeps) {
       linked.handledAt = deps.now();
       linked.review = undefined;
       save();
-      log(`#${issueId}: supervisión terminada (${verdict ?? "sin veredicto"}) → ${next === "close" ? "cierre con Finalizar/A su hora/Rechazar/Esperar" : next === "fix" ? `corrección ${linked.fixes}/${cfg.maxFixes}` : "se sube al propietario"}`);
+      log(`#${issueId}: supervisión${review.validator === 2 ? " 2" : ""} terminada (${verdict ?? "sin veredicto"}) → ${next === "close" ? "cierre con Finalizar/A su hora/Rechazar/Esperar" : next === "fix" ? `corrección ${linked.fixes}/${cfg.maxFixes}` : "se sube al propietario"}`);
+    }
+
+    // 1b. Validación del plan en curso: esperar su veredicto y decidir qué sigue.
+    if (linked.planReview) {
+      const pr = linked.planReview;
+      const answers = assistants.filter((m) => m.createdAt > pr.startedAt);
+      const done = answers.some((m) => m.completedAt !== undefined);
+      if (!done && deps.now() - pr.startedAt < cfg.reviewTimeoutMs) return;
+      const verdict = done ? parseVerdict(answers.map(textOf).join("\n")) : undefined;
+      linked.planReviewed = pr.planAt;
+      linked.planReview = undefined;
+      // Lo que dijo el validador no son marcas del agente.
+      linked.handledAt = deps.now();
+      if (verdict === "OBSERVACIONES" && (linked.planFixes ?? 0) < 1) {
+        linked.planFixes = (linked.planFixes ?? 0) + 1;
+        linked.pending = { prompt: planFixPrompt(issueId) };
+        log(`#${issueId}: validación del plan con observaciones → el planificador lo ajusta (${linked.planFixes}/1)`);
+      } else {
+        const model = home(linked);
+        if (model) await deps.setModel(taskId, model);
+        log(`#${issueId}: validación del plan terminada (${verdict ?? "sin veredicto"}) → espera la aprobación del propietario`);
+      }
+      save();
     }
 
     // 2. Mensaje del vigilante pendiente: se entrega con el modelo que toca.
@@ -573,7 +629,7 @@ export function createCycle(deps: CycleDeps) {
         await deps.setModel(taskId, cfg.reviewModel);
         const startedAt = deps.now();
         await deps.send(taskId, reviewPrompt({ issueId, kind, request, plan: kind === "trabajo" ? linked.plan : undefined, preview, second }));
-        linked.review = { startedAt, kind, second, preview };
+        linked.review = { startedAt, kind, second, preview, validator: 1 };
         linked.reviews = (linked.reviews ?? 0) + 1;
         log(`#${issueId}: ${mark}${preview ? " con vista previa" : " sin vista previa"} → supervisión ${linked.reviews}/${cfg.maxReviews} con ${cfg.reviewModel}`);
       }
@@ -596,6 +652,13 @@ export function createCycle(deps: CycleDeps) {
           log(`#${issueId}: PROGRAMADO y su bloque ya terminó → se le pide publicar ahora`);
         }
       }
+    } else if (mark === "PLAN" && cfg.planReviewModel && linked.planAt !== undefined && linked.planReviewed !== linked.planAt && linked.scheduled?.planAt !== linked.planAt) {
+      const request = await deps.request(issueId, linked);
+      await deps.setModel(taskId, cfg.planReviewModel);
+      const startedAt = deps.now();
+      await deps.send(taskId, planReviewPrompt({ issueId, request, plan: linked.plan, fixed: (linked.planFixes ?? 0) > 0 }));
+      linked.planReview = { startedAt, planAt: linked.planAt };
+      log(`#${issueId}: PLAN → validación del plan con ${cfg.planReviewModel}`);
     } else if (mark === "APROBADO") {
       await scheduleIfApproved(issueId, linked, snap);
       log(`#${issueId}: APROBADO${linked.scheduled?.planAt === linked.planAt ? " → espera a que empiece su bloque" : " (aún sin agendar: no encuentro la aprobación del propietario o la agenda falló)"}`);

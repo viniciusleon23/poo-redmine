@@ -11,7 +11,7 @@ const answered = (option: string): Part => ({ kind: "tool", tool: "question", st
 /** Una conversación simulada y el vigilante sobre ella. */
 function scene(
   extra: Partial<Linked> = {},
-  cfg: Partial<{ model: string; analysisModel: string | undefined; reviewModel: string | undefined; maxFixes: number; maxReviews: number; reviewTimeoutMs: number }> = {},
+  cfg: Partial<{ model: string; analysisModel: string | undefined; planReviewModel: string | undefined; reviewModel: string | undefined; secondReviewModel: string | undefined; maxFixes: number; maxReviews: number; reviewTimeoutMs: number }> = {},
   agenda?: {
     fails?: () => boolean;
     gate?: () => { wait: boolean; until?: number };
@@ -772,4 +772,99 @@ test("al aprobar se puede decir dónde va: «antes de la 39137» en el chat, o `
   await b.run();
   await b.decide("aprobar");
   assert.deepEqual(b.orders, [undefined]);
+});
+
+const PLANNER = "claude/claude-opus-5-5@medium";
+const NEON = "antigravity/gemini-4-neon-medium";
+
+test("orquestación: Neon valida el plan antes del propietario; con observaciones el planificador ajusta una vez", async () => {
+  const s = scene({ mode: "analisis" }, { model: WORK, analysisModel: PLANNER, planReviewModel: NEON, reviewModel: PLANNER, secondReviewModel: NEON });
+  s.agent(`Diagnóstico.\n\n${PLAN}\n\nEtapa: PLAN`);
+  await s.run();
+  assert.deepEqual(s.models, [NEON], "el plan pasa a Neon");
+  assert.match(s.sent[0]!, /^Validación del plan \(Redmine #39015\)/);
+  assert.match(s.sent[0]!, /Qué cambiamos nosotros/);
+  assert.match(s.sent[0]!, /de 9:00 a 18:00/);
+  assert.match(s.sent[0]!, /Veredicto: CUMPLE \| OBSERVACIONES/);
+
+  // Mientras Neon no responde, nada.
+  await s.run();
+  assert.equal(s.sent.length, 1);
+
+  s.agent("Veredicto: OBSERVACIONES\n1. Falta el texto del comentario final.");
+  await s.run();
+  assert.equal(s.linked.planFixes, 1);
+  assert.deepEqual(s.models, [NEON, PLANNER], "el ajuste lo hace el planificador");
+  assert.match(s.sent[1]!, /^El validador revisó tu plan/);
+
+  // Plan ajustado: Neon entra otra vez; si vuelve a observar, ya no hay otra ronda y decide el propietario.
+  s.agent(`Plan ajustado.\n\n${PLAN}\n\nEtapa: PLAN`);
+  await s.run();
+  assert.deepEqual(s.models, [NEON, PLANNER, NEON]);
+  assert.match(s.sent[2]!, /segunda y última pasada/);
+  s.agent("Veredicto: OBSERVACIONES\n1. Sigue algo.");
+  await s.run();
+  assert.equal(s.sent.length, 3, "no hay segunda ronda de ajuste");
+  assert.deepEqual(s.models, [NEON, PLANNER, NEON, PLANNER], "la conversación vuelve al planificador para el propietario");
+  assert.equal(s.linked.planReview, undefined);
+
+  // Ese mismo plan no se vuelve a validar.
+  await s.run();
+  assert.equal(s.sent.length, 3);
+});
+
+test("orquestación: plan que cumple queda para el propietario; entrega con Opus y luego Neon, y el cierre solo si los dos cumplen", async () => {
+  const s = scene({ mode: "analisis" }, { model: WORK, analysisModel: PLANNER, planReviewModel: NEON, reviewModel: PLANNER, secondReviewModel: NEON });
+  s.agent(`Diagnóstico.\n\n${PLAN}\n\nEtapa: PLAN`);
+  await s.run();
+  s.agent("Veredicto: CUMPLE");
+  await s.run();
+  assert.equal(s.sent.length, 1, "con el plan validado no se manda nada: decide el propietario");
+  assert.deepEqual(s.models, [NEON, PLANNER]);
+
+  // Aprobado; empieza su bloque (desde aquí trabaja el ejecutor) y Devin entrega.
+  s.linked.mode = "trabajo";
+  // Primero el supervisor (Opus) y, si cumple, Neon.
+  s.setPreview("Hola Hugo, ya quedó.");
+  s.agent("Hecho.\n\nEtapa: EJECUTADO", answered("Aprobar"));
+  await s.run();
+  assert.equal(s.models.at(-1), PLANNER);
+  assert.match(s.sent.at(-1)!, /^Supervisión independiente/);
+  s.agent("Veredicto: CUMPLE");
+  await s.run();
+  assert.equal(s.models.at(-1), NEON);
+  assert.match(s.sent.at(-1)!, /^Segunda validación independiente/);
+  assert.match(s.sent.at(-1)!, /Hola Hugo, ya quedó/);
+  assert.equal(s.linked.review?.validator, 2);
+
+  // Neon observa: corrige el ejecutor y vuelve a empezar por el supervisor.
+  s.agent("Veredicto: OBSERVACIONES\n1. Falta una prueba.");
+  await s.run();
+  assert.equal(s.linked.fixes, 1);
+  assert.equal(s.models.at(-1), WORK, "la corrección la hace el ejecutor");
+  assert.match(s.sent.at(-1)!, /^El supervisor revisó tu trabajo/);
+  s.agent("Corregido.\n\nEtapa: EJECUTADO");
+  await s.run();
+  assert.equal(s.models.at(-1), PLANNER);
+  s.agent("Veredicto: CUMPLE");
+  await s.run();
+  assert.equal(s.models.at(-1), NEON);
+  s.agent("Veredicto: CUMPLE");
+  await s.run();
+  assert.equal(s.models.at(-1), WORK);
+  assert.match(s.sent.at(-1)!, /^El supervisor confirmó/);
+  assert.ok(s.logs.some((l) => /supervisión 2 terminada \(CUMPLE\)/.test(l)));
+});
+
+test("sin validador del plan ni segundo validador, el flujo es el de siempre", async () => {
+  const s = scene();
+  s.agent(`Diagnóstico.\n\n${PLAN}\n\nEtapa: PLAN`);
+  await s.run();
+  assert.equal(s.sent.length, 0);
+  s.setPreview("Hola.");
+  s.agent("Hecho.\n\nEtapa: EJECUTADO", answered("Aprobar"));
+  await s.run();
+  s.agent("Veredicto: CUMPLE");
+  await s.run();
+  assert.match(s.sent.at(-1)!, /^El supervisor confirmó/);
 });

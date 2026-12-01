@@ -112,6 +112,9 @@ const ackEnabled = (process.env.REDMINE_ACK ?? "1") === "1";
 const stableTool = `${process.env.HOME}/poo-redmine/bin/redmine_comentar.py`;
 const commentTool = process.env.REDMINE_COMMENT_TOOL ?? (existsSync(stableTool) ? stableTool : resolve(root, "bin/redmine_comentar.py"));
 const reviewModel = process.env.REDMINE_REVIEW_MODEL || undefined;
+// Segundo validador de la entrega (después del supervisor) y validador del plan (antes del propietario).
+const secondReviewModel = process.env.REDMINE_REVIEW_MODEL_2 || undefined;
+const planReviewModel = process.env.REDMINE_PLAN_REVIEW_MODEL || undefined;
 // Rondas de corrección tras el supervisor y pasadas del supervisor por ciclo (un ciclo empieza
 // con cada mensaje del propietario o comentario nuevo de Redmine).
 const maxFixes = Number(process.env.REDMINE_MAX_FIXES ?? 1);
@@ -857,7 +860,7 @@ const { cycle, resetCycle, decide, kickReady } = createCycle({
   save,
   log,
   now: Date.now,
-  cfg: { model, analysisModel, reviewModel, maxFixes, maxReviews, reviewTimeoutMs },
+  cfg: { model, analysisModel, planReviewModel, reviewModel, secondReviewModel, maxFixes, maxReviews, reviewTimeoutMs },
 });
 
 /**
