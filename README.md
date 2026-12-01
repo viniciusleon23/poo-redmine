@@ -93,10 +93,11 @@ la Agenda dice por qué. Las juntas con otras personas tampoco se mueven solas.
 El vigilante lee cada dos minutos lo que se movió en Redmine (cualquier petición que la cuenta
 vea) y busca comentarios de otras personas que nombren al propietario (`@login`, su nombre o los
 alias de `MENCIONES_ALIAS`). **No contesta**: avisa por Discord (el canal de la pasarela) y deja la
-mención en una bandeja (`menciones.json`) con quién, cuándo, dónde y el pasaje. Queda atendida
-cuando el propietario comenta después en esa petición, cuando la marca, o cuando pide «atender»:
-entonces Poo la analiza con el mismo flujo de una respuesta (análisis, supervisor y su decisión),
-aunque la petición sea de otra persona; nada se publica solo.
+mención en una bandeja (`menciones.json`) con quién, cuándo, dónde y el pasaje. El propietario
+**no entra a Redmine**: ni el aviso ni la Agenda llevan enlace hacia allá. Con «atender», Poo la
+analiza con el mismo flujo de una respuesta (análisis, supervisor y su decisión), aunque la
+petición sea de otra persona; nada se publica solo. Queda atendida cuando esa respuesta se
+publica (un comentario de su cuenta posterior a la mención) o cuando él la marca.
 
 ### Dependencia con el frontal
 

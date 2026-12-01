@@ -95,10 +95,10 @@ test("trazabilidad: no se repiten, se avisan una vez y quedan atendidas cuando e
 test("el aviso dice quién, dónde y qué, y que Poo no contesta solo", () => {
   const [m] = scanMentions(issue(39108, { id: 70, name: "Eliu Hepher G." }, [[1, 50, "Catalina P.", "15:00", "@vinileon ¿nos apoyas?"]]), { ownerId: ME, matches, after: 0, url }).found;
   const text = mentionNotice(m!, () => "lun 30, 09:00");
-  assert.match(text, /^🔔 Te mencionaron en Redmine · #39108 «Petición 39108» \(asignada a Eliu Hepher G\.\)/);
+  assert.match(text, /^🔔 Te mencionaron · #39108 «Petición 39108» \(asignada a Eliu Hepher G\.\)/);
   assert.match(text, /Catalina P\., lun 30, 09:00: «@vinileon ¿nos apoyas\?»/);
-  assert.match(text, /http:\/\/redmine\/issues\/39108#change-1/);
-  assert.match(text, /Poo no contesta/);
+  assert.doesNotMatch(text, /https?:\/\//, "el propietario no entra a Redmine: el aviso no lleva enlace");
+  assert.match(text, /Poo no contesta solo: en la Agenda/);
 });
 
 test("avisos por Discord: el canal sale del entorno o del archivo de la pasarela, y un fallo nunca tumba al vigilante", async () => {
