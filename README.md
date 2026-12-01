@@ -62,8 +62,11 @@ Al aprobar el plan, el vigilante:
 2. **suelta la subtarea en Redmine conforme llega su día** (`REDMINE_SUBTASK_RELEASE=dia`; `bloque`
    = cuando empieza su bloque; `plan` = todas al aprobar): tipo «Subtarea», hija de la petición,
    asignada al propietario, con su tiempo estimado y sus fechas. **Sin acuse ni comentarios**;
-3. la pasa a «En curso» cuando empieza su bloque y a «Terminado por Desarrollo»
-   (`REDMINE_STEP_DONE_STATUS`) cuando el agente la entregó y su bloque terminó;
+3. mantiene sus fechas al día con la agenda. **Su estado no se mueve por defecto**: este Redmine
+   pide un comentario con el motivo para cada cambio de estado, y a la propia cuenta no se le
+   escriben comentarios. Con `REDMINE_SUBTASK_ESTADOS=1` sí avanza («En curso» con su bloque y
+   «Terminado por Desarrollo» —`REDMINE_STEP_DONE_STATUS`— cuando el agente la entregó y su
+   bloque terminó), con una línea de motivo sin saludo;
 4. le manda al agente el arranque de esa subtarea, y solo de esa. El supervisor entra una vez, al
    final, cuando la última cierra con `Etapa: EJECUTADO`.
 
