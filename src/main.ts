@@ -166,6 +166,18 @@ const frontPeople: FrontPerson[] = (process.env.FRONT_PEOPLE ?? "")
 const stepRelease = ((v) => (v === "bloque" || v === "plan" ? v : "dia"))((process.env.REDMINE_SUBTASK_RELEASE ?? "dia").trim().toLowerCase());
 /** Estado al que pasa la subtarea de un paso cuando el agente lo entregó y su bloque terminó. */
 const stepDoneStatus = process.env.REDMINE_STEP_DONE_STATUS ?? HANDOFF_STATUS;
+/**
+ * Este Redmine no deja cambiar un estado sin un comentario con el motivo («Para cambiar el estado
+ * escribe un comentario con el motivo», visto el 30/11 en #39177). Como a la propia cuenta no se
+ * le escriben comentarios, por defecto las subtareas propias **no cambian de estado**: llevan su
+ * tiempo y sus fechas, y su avance se ve en la agenda. Con `REDMINE_SUBTASK_ESTADOS=1` sí
+ * avanzan («En curso» con su bloque y su estado final al entregarse), con una línea de motivo.
+ */
+const stepStatuses = (process.env.REDMINE_SUBTASK_ESTADOS ?? "0") === "1";
+const STEP_START_NOTE = "Empieza su bloque en la agenda.";
+const STEP_DONE_NOTE = "Entregada; terminó su bloque en la agenda.";
+/** Motivo del paso a «En curso» en una petición que abrió la propia cuenta (sin saludo: no se le escribe a uno mismo). */
+const SELF_START_NOTE = "Plan aprobado; en curso según la agenda.";
 /** `peticion`: el trabajo sin subtareas se aparta ligado a la petición (no se puede recorrer). Por defecto, bloques libres con su enlace. */
 const tiedBlocks = (process.env.AGENDA_BLOQUES ?? "libres").trim().toLowerCase() === "peticion";
 // Menciones: cada cuánto se leen, cómo le dicen al propietario y cuántos días hacia atrás se registran al arrancar.
@@ -270,7 +282,8 @@ async function pickUp(issue: Issue): Promise<string> {
   // La frase sale del catálogo sin repetir la última que recibió esa persona.
   const ack = ackEnabled && !self ? ackComment(issue.author.name, { last: state.acks?.[String(issue.author.id)] }) : undefined;
   const body: Record<string, unknown> = {};
-  if (changeStatus) body.status_id = statusId;
+  // Redmine pide un comentario para cambiar el estado: sin acuse (petición propia), el estado se queda.
+  if (changeStatus && ack) body.status_id = statusId;
   if (ack) body.notes = ack.text;
   if (!Object.keys(body).length)
     return `sin cambio: sigue en «${issue.status.name}»${allowed ? "" : ` (su tipo, ${issue.tracker.name}, no tiene «${pickupStatus}»)`}${self ? "; la abrió la propia cuenta, sin acuse" : ackEnabled ? "" : "; el acuse está apagado"}`;
@@ -280,8 +293,8 @@ async function pickUp(issue: Issue): Promise<string> {
     save();
   }
   const after = await redmine.detail(issue.id);
-  if (changeStatus && after.status.id !== statusId) throw new Error(`#${issue.id} quedó en «${after.status.name}», no en «${pickupStatus}»`);
-  const done = [changeStatus ? `pasó de «${issue.status.name}» a «${after.status.name}»` : `sigue en «${after.status.name}»${allowed ? "" : ` (su tipo, ${issue.tracker.name}, no tiene «${pickupStatus}»)`}`];
+  if (changeStatus && ack && after.status.id !== statusId) throw new Error(`#${issue.id} quedó en «${after.status.name}», no en «${pickupStatus}»`);
+  const done = [changeStatus && ack ? `pasó de «${issue.status.name}» a «${after.status.name}»` : `sigue en «${after.status.name}»${allowed ? "" : ` (su tipo, ${issue.tracker.name}, no tiene «${pickupStatus}»)`}`];
   if (ack) done.push(`acuse de recibo publicado (frase ${ack.index + 1} del catálogo)`);
   return done.join("; ");
 }
@@ -319,14 +332,16 @@ async function startIssue(issueId: string, linked: Linked, force = false): Promi
     return done(`ya estaba en «${START_STATUS}»${Object.keys(fields).length ? "; fecha fin y tiempo estimado al día" : ""}`);
   }
   if (!OURS_STATUSES.some((n) => same(n, issue.status.name)) && !force) return done(`está en «${issue.status.name}»; no se pasa a «${START_STATUS}»`);
-  const note = startComment(issue.author.name, { last: state.starts?.[String(issue.author.id)] });
+  // A una petición que abrió la propia cuenta no se le saluda: va el motivo, en una línea.
+  const self = state.userId !== undefined && issue.author.id === state.userId;
+  const note = self ? { index: state.starts?.[String(issue.author.id)] ?? 0, text: SELF_START_NOTE } : startComment(issue.author.name, { last: state.starts?.[String(issue.author.id)] });
   await redmine.update(issue.id, { ...fields, status_id: await redmine.statusId(START_STATUS), notes: note.text });
   const after = await redmine.detail(issue.id);
   if (!same(after.status.name, START_STATUS)) throw new Error(`#${issueId} quedó en «${after.status.name}», no en «${START_STATUS}»`);
   state.starts = { ...state.starts, [String(issue.author.id)]: note.index };
   linked.startedAt = Date.now();
   known.set(issueId, after);
-  return done(`pasó de «${issue.status.name}» a «${START_STATUS}» (fin ${after.due_date ?? due}, ${hours} h estimadas; aviso ${note.index + 1} del catálogo)`);
+  return done(`pasó de «${issue.status.name}» a «${START_STATUS}» (fin ${after.due_date ?? due}, ${hours} h estimadas; ${self ? "motivo sin saludo: la abrió la propia cuenta" : `aviso ${note.index + 1} del catálogo`})`);
 }
 
 const brainSearch = process.env.BRAIN_SEARCH_BIN ?? "/home/poo/.local/bin/brain-buscar";
@@ -388,6 +403,9 @@ function newIssuePrompt(issue: Issue, pickup: string, antecedentes: string) {
     `Proyecto: ${issue.project.name} · Tipo: ${issue.tracker.name} · Prioridad: ${issue.priority.name} · Autor: ${issue.author.name} · Creada: ${issue.created_on}${issue.due_date ? ` · Fecha fin pedida: ${issue.due_date}` : ""}`,
     ...fields,
     `Estado en Redmine: ${pickup}.`,
+    ...(state.userId !== undefined && issue.author.id === state.userId
+      ? ["**Esta petición la abrí yo mismo.** El comentario de cierre no saluda ni se dirige a nadie: es una nota breve de qué quedó hecho y cómo se verificó."]
+      : []),
     "",
     workRules(issue.id, issue.author.name, commentTool),
     "",
@@ -641,9 +659,10 @@ async function schedule(issueId: string, linked: Linked): Promise<string> {
 
 /**
  * Las subtareas de un plan, en Redmine: se crean a nombre del propietario conforme les llega su
- * turno (`REDMINE_SUBTASK_RELEASE`), pasan a «En curso» cuando empieza su bloque y a su estado
- * final cuando el agente las entregó y el bloque terminó. Sin notas: no se le escribe a la propia
- * cuenta. Nunca abren conversación (quedan registradas como paso de su tarea original).
+ * turno (`REDMINE_SUBTASK_RELEASE`), con su tiempo estimado y sus fechas, que siguen a la agenda.
+ * Sus estados solo se mueven con `REDMINE_SUBTASK_ESTADOS=1` (Redmine pide un comentario para
+ * cada cambio, y a la propia cuenta no se le escribe sin que lo pida). Nunca abren conversación
+ * (quedan registradas como paso de su tarea original).
  */
 async function stepSubtasks(issueId: string, linked: Linked) {
   if (!linked.steps?.length || linked.stepsPlan !== linked.scheduled?.planAt || state.userId === undefined) return;
@@ -689,16 +708,18 @@ async function stepSubtasks(issueId: string, linked: Linked) {
         changed = true;
         log(`#${issueId}: subtarea #${step.subtaskId} recorrida en Redmine → ${startDay}`);
       }
+      // Los estados de una subtarea propia solo se mueven si el propietario lo pidió (llevan una línea de motivo).
+      if (!stepStatuses) continue;
       if (!step.startedNoted && step.start <= now) {
         step.startedNoted = true;
         changed = true;
-        await moveStep(step, START_STATUS, { estimated_hours: step.minutes / 60, start_date: startDay, due_date: dueDay });
+        await moveStep(step, START_STATUS, STEP_START_NOTE, { estimated_hours: step.minutes / 60, start_date: startDay, due_date: dueDay });
         log(`#${issueId}: subtarea #${step.subtaskId} (${step.n}/${linked.steps.length}) → «${START_STATUS}»`);
       }
       if (!step.doneNoted && step.startedNoted && step.doneAt !== undefined && step.end <= now) {
         step.doneNoted = true;
         changed = true;
-        await moveStep(step, stepDoneStatus);
+        await moveStep(step, stepDoneStatus, STEP_DONE_NOTE);
         log(`#${issueId}: subtarea #${step.subtaskId} (${step.n}/${linked.steps.length}) → «${stepDoneStatus}»`);
       }
     } catch (err) {
@@ -711,15 +732,15 @@ async function stepSubtasks(issueId: string, linked: Linked) {
   if (changed) save();
 }
 
-/** Cambia el estado de la subtarea de un paso, sin nota, si sigue siendo nuestra y Redmine lo permite desde donde está. */
-async function moveStep(step: Step, status: string, fields: Record<string, unknown> = {}) {
+/** Cambia el estado de la subtarea de un paso, con su línea de motivo, si sigue siendo nuestra y Redmine lo permite desde donde está. */
+async function moveStep(step: Step, status: string, notes: string, fields: Record<string, unknown> = {}) {
   const sub = await redmine.detail(step.subtaskId!);
   if ((await redmine.closedStatuses()).has(sub.status.id) || same(sub.status.name, status)) return;
   if (sub.assigned_to && state.userId !== undefined && sub.assigned_to.id !== state.userId) return;
   if (sub.allowed_statuses?.length && !sub.allowed_statuses.some((x) => same(x.name, status))) throw new Error(`Redmine no ofrece «${status}» desde «${sub.status.name}»`);
-  await redmine.update(sub.id, { ...fields, status_id: await redmine.statusId(status) });
+  await redmine.update(sub.id, { ...fields, status_id: await redmine.statusId(status), notes });
   const after = await redmine.detail(sub.id);
-  if (!same(after.status.name, status)) throw new Error(`quedó en «${after.status.name}», no en «${status}» (¿Redmine pide una nota para ese cambio?)`);
+  if (!same(after.status.name, status)) throw new Error(`quedó en «${after.status.name}», no en «${status}»`);
 }
 
 /**
@@ -1593,7 +1614,7 @@ async function main() {
   }
   serveAgenda();
   log(`vigilando ${redmineUrl} cada ${pollSeconds} s; estado en ${stateFile}; agenda ${planner ? `de ${process.env.AGENDA_USUARIO}` : "sin configurar (las peticiones no pasarán a «En curso» solas)"}`);
-  log(`subtareas: se sueltan en Redmine por «${stepRelease}» y terminan en «${stepDoneStatus}»; bloques ${tiedBlocks ? "ligados a la petición (no se recorren)" : "libres con enlace (se pueden recorrer)"}; menciones ${mentionsOn ? `cada ${mentionEveryMs / 1000} s` : "apagadas"}; avisos por Discord ${notifier.ready ? "listos" : "sin canal"}`);
+  log(`subtareas: se sueltan en Redmine por «${stepRelease}» y ${stepStatuses ? `avanzan de estado con una línea de motivo (terminan en «${stepDoneStatus}»)` : "no cambian de estado (Redmine pide un comentario para eso)"}; bloques ${tiedBlocks ? "ligados a la petición (no se recorren)" : "libres con enlace (se pueden recorrer)"}; menciones ${mentionsOn ? `cada ${mentionEveryMs / 1000} s` : "apagadas"}; avisos por Discord ${notifier.ready ? "listos" : "sin canal"}`);
   let lastBeat = 0;
   for (;;) {
     try {
