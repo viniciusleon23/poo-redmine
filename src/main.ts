@@ -50,7 +50,7 @@ import type { Mention, MentionState } from "./redmine/mentions.ts";
 import { parseOrder, stepSubject, stepsMinutes } from "./redmine/steps.ts";
 import type { Step } from "./redmine/steps.ts";
 import { QuickError, parseQuick } from "./agenda/quick.ts";
-import { dateKey, parseClock, zonedMs } from "./agenda/slots.ts";
+import { dateKey, inWorkHours, parseClock, zonedMs } from "./agenda/slots.ts";
 import type { WorkWeek } from "./agenda/slots.ts";
 import { Poo } from "./poo.ts";
 import { createRedmine, fieldValue, lastJournalId, notesFromOthers } from "./redmine/api.ts";
@@ -1107,6 +1107,9 @@ async function tick() {
  */
 async function startScheduled(only?: string) {
   if (!planner) return;
+  // Pasar a «En curso» escribe en Redmine (estado y comentario): espera a la jornada. El tiempo ya
+  // quedó apartado en la agenda; lo de Redmine sale a las 9:00 del siguiente día hábil.
+  if (!inWorkHours(Date.now(), week)) return;
   for (const [id, linked] of Object.entries(state.issues)) {
     if (only !== undefined && id !== only) continue;
     if (!linked.taskId || linked.gone || linked.closedNoted || !linked.scheduled) continue;
@@ -1133,9 +1136,12 @@ async function agendaTick() {
   overview = undefined;
   for (const [id, linked] of Object.entries(state.issues)) {
     if (!linked.taskId || linked.gone || linked.closedNoted || !linked.scheduled) continue;
-    // Las subtareas del plan, en Redmine, y las fechas de la petición siguen a la agenda.
-    await stepSubtasks(id, linked).catch((err) => log(`#${id}: subtareas pendientes (${errorText(err)})`));
-    await syncDates(id, linked).catch((err) => log(`#${id}: no pude poner al día sus fechas en Redmine (${errorText(err)})`));
+    // Las subtareas del plan, en Redmine, y las fechas de la petición siguen a la agenda; en Redmine
+    // solo dentro de la jornada (lo que se recorra de noche se refleja a las 9:00).
+    if (inWorkHours(Date.now(), week)) {
+      await stepSubtasks(id, linked).catch((err) => log(`#${id}: subtareas pendientes (${errorText(err)})`));
+      await syncDates(id, linked).catch((err) => log(`#${id}: no pude poner al día sus fechas en Redmine (${errorText(err)})`));
+    }
     if (kickReady(id, linked)) await cycle(id, linked).catch((err) => log(`#${id}: ciclo pendiente (${errorText(err)})`));
   }
 }

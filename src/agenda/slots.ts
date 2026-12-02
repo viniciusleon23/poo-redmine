@@ -115,6 +115,12 @@ export function workWindows(from: number, to: number, week: WorkWeek): Interval[
   return out;
 }
 
+/**
+ * ¿Es horario laboral? Nada se escribe en Redmine fuera de la jornada (lunes a viernes, 9:00–18:00
+ * en la zona de la agenda): lo pidió el propietario el 30/11/2026 y se volvió a ver el 01/12.
+ */
+export const inWorkHours = (ms: number, week: WorkWeek) => workWindows(ms, ms + MINUTE, week).some((w) => w.start <= ms);
+
 /** Une intervalos que se tocan o se enciman. */
 export function merge(intervals: Interval[]): Interval[] {
   const sorted = intervals.filter((i) => i.end > i.start).sort((a, b) => a.start - b.start);
