@@ -10,6 +10,7 @@
  *   POST /agenda/issues/:id/publish             «Publicar ya»: el cierre no espera al final del bloque
  *   POST /agenda/issues/:id/decision {decision, note?}   lo que decides sin ir al chat: aprobar/ajustar el plan; finalizar, programar, rechazar, esperar o retomar el cierre
  *   POST /agenda/issues/:id/comment  {notes}    tu versión del comentario de cierre: es la que se publica
+ *   POST /agenda/issues/:id/programar {notas, a_las} | {cancelar: true}   «publícalo mañana a las 10»: un comentario a hora fija
  *   GET  /agenda/issues/:id/readme              el README para el frontal que dejó Poo, para compartirlo
  *   POST /agenda/reservar {text, crear?}        «Reservar tiempo» con una frase: sin `crear` dice qué entendió y si choca; con `crear`, lo aparta
  *   POST /agenda/issues/:id/priorizar {antes}   «va antes»: adelanta esa petición a antes de la #antes y recorre lo demás
@@ -106,6 +107,10 @@ export interface IssueCard {
   published?: { at: number; result: string };
   /** Subió a dev y producción (marca DESPLEGADO o la subtarea de publicación entregada); `none`: no había nada que subir. */
   deployed?: { at: number; none?: boolean };
+  /** Comentario programado por el propietario: sale a esa hora (en horario de Redmine). */
+  programmed?: { at: number; notes: string };
+  /** Un comentario programado que no salió (texto guardado). */
+  programmedFailed?: { at: number; notes: string; error: string };
   /** Las subtareas del plan: las que propone (mientras lo apruebas) o las ya agendadas, con su bloque y su subtarea de Redmine. */
   steps?: {
     n: number;
@@ -182,6 +187,8 @@ export interface AgendaHttpOptions {
   markMention?(id: string, what: "vista" | "atendida" | "atender"): Promise<string>;
   /** El propietario edita el comentario de cierre. */
   setComment?(issueId: number, notes: string): Promise<void>;
+  /** «Publícalo mañana a las 10»: deja el comentario programado (o lo cancela) y dice cuándo sale. */
+  program?(issueId: number, input: { notes?: string; at?: number; cancel?: boolean }): Promise<string>;
   /** README para el frontal de esa petición. */
   readme?(issueId: number): Promise<{ name: string; text: string } | undefined>;
   /** «Reservar tiempo» con una frase; sin `create` solo la interpreta. */
@@ -320,7 +327,7 @@ export function startAgendaHttp(options: AgendaHttpOptions) {
       return send(200, { data: { ok: true, done: await options.markMention(mention[1]!, what) } });
     }
 
-    const issue = /^\/agenda\/issues\/(\d{1,9})\/(plan|publish|decision|comment|priorizar|reacomodar)$/.exec(path);
+    const issue = /^\/agenda\/issues\/(\d{1,9})\/(plan|publish|decision|comment|priorizar|reacomodar|programar)$/.exec(path);
     if (issue && req.method === "POST") {
       const id = Number(issue[1]);
       if (issue[2] === "priorizar") {
@@ -349,6 +356,17 @@ export function startAgendaHttp(options: AgendaHttpOptions) {
         if (!notes || notes.length > 8000 || !options.setComment) throw new PlanError("datos", "El comentario va de 1 a 8000 caracteres.");
         await options.setComment(id, notes);
         return send(200, { data: { ok: true } });
+      }
+      if (issue[2] === "programar") {
+        const body = JSON.parse((await readBody(req)) || "{}") as { notas?: unknown; a_las?: unknown; cancelar?: unknown };
+        if (!options.program) throw new PlanError("datos", "No disponible.");
+        if (body.cancelar === true) return send(200, { data: { ok: true, done: await options.program(id, { cancel: true }) } });
+        const notes = typeof body.notas === "string" ? body.notas.trim() : "";
+        // Con fecha, hora y zona explícitas: sin zona, Date.parse adivina (servidor o UTC).
+        const at = typeof body.a_las === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/.test(body.a_las) ? Date.parse(body.a_las) : NaN;
+        if (!notes || notes.length > 8000) throw new PlanError("datos", "El comentario va de 1 a 8000 caracteres, en `notas`.");
+        if (!Number.isFinite(at)) throw new PlanError("datos", "Dime la hora en `a_las`, con fecha y zona (p. ej. 2026-12-02T10:00:00-06:00).");
+        return send(200, { data: { ok: true, done: await options.program(id, { notes, at }) } });
       }
       if (issue[2] === "publish") {
         await options.publishNow(id);

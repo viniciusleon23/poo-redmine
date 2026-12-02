@@ -1179,7 +1179,7 @@ async function tick() {
     // cuenta bajo ella): es un paso de ese plan, no una asignación. Ni acuse ni conversación.
     const stepParent = ownStepOf(i);
     if (stepParent !== undefined && (!linked || (linked.taskId && !linked.scheduled && !linked.planApproved && !linked.published))) {
-      state.issues[i.id] = { stepOf: stepParent, lastJournalId: linked?.lastJournalId ?? 0, linkedAt: linked?.linkedAt ?? new Date().toISOString(), ...(linked?.taskId ? { orphanTaskId: linked.taskId } : {}) };
+      state.issues[i.id] = { stepOf: stepParent, lastJournalId: linked?.lastJournalId ?? 0, linkedAt: linked?.linkedAt ?? new Date().toISOString(), ...(linked?.taskId ? { orphanTaskId: linked.taskId } : {}), ...(linked?.programmed ? { programmed: linked.programmed } : {}) };
       save();
       log(`#${i.id}: es subtarea propia de #${stepParent} → paso de ese plan, sin acuse ni conversación${linked?.taskId ? ` (la conversación ${linked.taskId} que se le abrió queda sin uso)` : ""}`);
       continue;
@@ -1245,6 +1245,7 @@ async function startScheduled(only?: string) {
 
 /** La agenda manda: refleja lo que se movió allá, pasa a «En curso» lo aprobado y arranca lo que ya empezó. */
 async function agendaTick() {
+  await publishProgrammed().catch((err) => log(`comentarios programados: ${errorText(err)}`));
   if (!planner) return;
   await planner.sync();
   if (plannerState.syncError) log(`agenda: no pude leerla (${plannerState.syncError})`);
@@ -1493,6 +1494,8 @@ function issueCards(): IssueCard[] {
       mode: linked?.mode,
       published: linked?.published ? { at: linked.published.at, result: linked.published.result } : undefined,
       deployed: deployedOf(linked),
+      programmed: linked?.programmed ? { at: linked.programmed.at, notes: linked.programmed.notes } : undefined,
+      programmedFailed: linked?.programmedFailed ? { at: linked.programmedFailed.at, notes: linked.programmedFailed.notes, error: linked.programmedFailed.error } : undefined,
     });
   }
   return cards.sort(byTurn);
@@ -1545,6 +1548,95 @@ function findReadme(directory: string): { path: string; name: string; at: number
 }
 
 /** El propietario edita el comentario de cierre: su texto es el que se publica. */
+// ---------- comentario programado ----------
+// «Así responde… ponlo para mañana a las 10» (01/12/2026): una orden explícita con texto y hora no
+// necesita análisis. Se guarda tal cual, se ve en la app y sale a su hora, sin mover el estado.
+
+/** Programa (o cancela) el comentario de la petición. Fuera de horario, sale al abrir la jornada. */
+async function programComment(issueId: number, input: { notes?: string; at?: number; cancel?: boolean }): Promise<string> {
+  const id = String(issueId);
+  const linked = state.issues[id];
+  if (!linked) throw new PlanError("no_encontrada", `No sigo la #${issueId}: solo se programa en peticiones que el vigilante conoce.`);
+  if (input.cancel) {
+    const had = linked.programmed;
+    if (had?.sending) throw new PlanError("datos", `#${issueId}: el comentario ya se está publicando.`);
+    linked.programmed = undefined;
+    save();
+    if (had) void notifier.send(`🗓️ #${issueId}: se canceló el comentario programado para ${clock(had.at)}.`);
+    return had ? `#${issueId}: se canceló el comentario programado para ${clock(had.at)}.` : `#${issueId}: no tenía comentario programado.`;
+  }
+  const now = Date.now();
+  if (!input.notes || input.at === undefined) throw new PlanError("datos", "Faltan el texto o la hora.");
+  if (input.at < now - 60_000) throw new PlanError("datos", `Esa hora ya pasó (${clock(input.at)}).`);
+  if (input.at > now + 31 * 86_400_000) throw new PlanError("datos", "Solo se programa hasta 31 días adelante.");
+  if (linked.programmed?.sending) throw new PlanError("datos", `#${issueId}: el comentario anterior se está publicando; vuelve a intentarlo en un minuto.`);
+  const previous = linked.programmed;
+  const at = nextWorkStart(Math.max(input.at, now), office) ?? input.at;
+  linked.programmed = { notes: input.notes, at, setAt: now };
+  linked.programmedFailed = undefined;
+  save();
+  const moved = at !== input.at ? ` (pediste ${clock(input.at)}, fuera de horario de Redmine)` : "";
+  const replaced = previous ? ` Reemplaza al que estaba para ${clock(previous.at)}.` : "";
+  const done = `#${issueId}: comentario programado para ${clock(at)}${moved}. Sale tal cual, sin cambiar el estado.${replaced}`;
+  log(`Comentario programado → ${done}`);
+  // El propietario ve el texto exacto en cuanto se programa: si no es el que aprobó, lo cancela.
+  void notifier.send(`🗓️ #${issueId}: comentario programado para ${clock(at)}.${replaced}\n\n${input.notes.slice(0, 1500)}`);
+  return done;
+}
+
+/** Publica en Redmine los comentarios programados cuya hora llegó (solo en horario, revisado en cada uno). */
+async function publishProgrammed() {
+  for (const [id, linked] of Object.entries(state.issues)) {
+    const p = linked.programmed;
+    if (!p || p.at > Date.now()) continue;
+    // Quedó a medias (el vigilante se reinició publicando): no se reintenta solo, para no publicar dos veces.
+    if (p.sending) {
+      linked.programmed = undefined;
+      linked.programmedFailed = { notes: p.notes, at: p.at, error: "el vigilante se reinició mientras lo publicaba; revisa en Redmine si salió" };
+      save();
+      void notifier.send(`⚠️ #${id}: el comentario programado quedó a medias (reinicio). Revisa si salió en Redmine; el texto está guardado.\n\n${p.notes.slice(0, 1500)}`);
+      continue;
+    }
+    if (!redmineOpen()) return;
+    if (linked.gone || linked.closedNoted) {
+      linked.programmed = undefined;
+      linked.programmedFailed = { notes: p.notes, at: p.at, error: "la petición ya no es nuestra o se cerró" };
+      save();
+      void notifier.send(`⚠️ #${id}: no publiqué el comentario programado: la petición ya no es nuestra o se cerró. El texto está guardado.`);
+      continue;
+    }
+    p.sending = Date.now();
+    save();
+    const file = resolve(stateDir, `programado-${id}.md`);
+    try {
+      writeFileSync(file, p.notes, { mode: 0o600 });
+      const args = [commentTool, id, "--notas-archivo", file, "--captura-dir", resolve(linked.directory ?? stateDir, "capturas")];
+      const result = await new Promise<string>((done, fail) =>
+        execFile("python3", args, { timeout: 240000, maxBuffer: 1 << 20, env: { ...process.env, REDMINE_PUBLICA: "vigilante", WATCHER_STATE_DIR: stateDir } }, (err, out, stderr) => {
+          if (err) return fail(new Error((stderr || err.message).trim().split("\n").pop()?.slice(0, 300) ?? "falló la publicación"));
+          const line = out.split("\n").find((l) => l.startsWith("RESULTADO: "));
+          done(line ? line.slice("RESULTADO: ".length).trim() : out.trim().split("\n")[0]!.slice(0, 300));
+        }),
+      );
+      linked.programmed = undefined;
+      linked.programmedDone = { at: Date.now(), result };
+      if (linked.taskId) linked.outbox = [...(linked.outbox ?? []), `Aviso del vigilante: el comentario programado de #${id} ya se publicó en Redmine (${result}). No lo vuelvas a publicar.`];
+      save();
+      log(`#${id}: comentario programado publicado (${result})`);
+      void notifier.send(`🐼 #${id}: salió el comentario programado. ${result}`);
+    } catch (err) {
+      // No se reintenta solo (pudo salir aunque falló la respuesta): se guarda el texto y se avisa con él.
+      linked.programmed = undefined;
+      linked.programmedFailed = { notes: p.notes, at: p.at, error: errorText(err) };
+      save();
+      log(`#${id}: no se pudo publicar el comentario programado (${errorText(err)}); texto guardado en programmedFailed`);
+      void notifier.send(`⚠️ #${id}: no se pudo publicar el comentario programado (${errorText(err)}). Revisa si salió; el texto está guardado:\n\n${p.notes.slice(0, 1500)}`);
+    } finally {
+      rmSync(file, { force: true });
+    }
+  }
+}
+
 function setComment(issueId: number, notes: string) {
   const linked = state.issues[String(issueId)];
   if (!linked?.taskId) throw new PlanError("no_encontrada", "Esa petición no tiene conversación.");
@@ -1675,6 +1767,7 @@ function serveAgenda() {
       }
     },
     setComment: async (issueId, notes) => setComment(issueId, notes),
+    program: (issueId, input) => programComment(issueId, input),
     reserve,
     // La cola que ve el propietario: el orden interno, con su horario; lo ligado en la agenda externa, como dato.
     queue: () => {
