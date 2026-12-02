@@ -136,6 +136,12 @@ export type Linked = {
   /** Cierre para el que ya se avisó de que falta algo para publicar (un aviso por cierre). */
   noticedAt?: number;
   published?: { hash: string; at: number; result: string };
+  /** Comentario que el propietario mandó publicar a una hora exacta (texto ya aprobado por él). */
+  programmed?: { notes: string; at: number; setAt: number; sending?: number };
+  /** El último comentario programado que salió (aparte de `published`, que es el del cierre). */
+  programmedDone?: { at: number; result: string };
+  /** Un comentario programado que no salió: se guarda el texto para no perderlo. */
+  programmedFailed?: { notes: string; at: number; error: string };
   /** Cuándo cerró con DESPLEGADO (dev y producción) o SIN DESPLIEGUE (no había nada que subir). */
   deployed?: { at: number; none?: boolean };
   /** Último mensaje del propietario ya tomado en cuenta. */
