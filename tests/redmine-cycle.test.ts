@@ -813,6 +813,32 @@ test("orquestación: Neon valida el plan antes del propietario; con observacione
   assert.equal(s.sent.length, 3);
 });
 
+test("una pregunta del propietario no dispara la validación del plan; un plan nuevo sí (#39193, 01/12/2026)", async () => {
+  // El plan se presentó antes de que existiera el validador y nunca se validó.
+  const s = scene({ mode: "analisis" }, { model: WORK, analysisModel: PLANNER, planReviewModel: NEON, reviewModel: PLANNER, secondReviewModel: NEON });
+  s.agent(`Diagnóstico.\n\n${PLAN}\n\nEtapa: PLAN`);
+  s.linked.handledAt = Date.now() * 2; // ya atendido, como el del 30/11
+  await s.run();
+  s.linked.handledAt = undefined;
+  s.linked.planReviewed = undefined;
+  const before = s.sent.length;
+
+  // El propietario pregunta y Poo solo le contesta, cerrando con PLAN porque el plan sigue pendiente.
+  s.owner("No entiendo qué piden contra lo que ya tenemos en dealer-config");
+  s.agent("Tu duda tiene sentido: la configuración no incluye la recepción.\n\n¿Apruebo el plan?\n\nEtapa: PLAN");
+  await s.run();
+  assert.equal(s.sent.length, before, "la respuesta queda como lo último que ve el propietario");
+  assert.equal(s.linked.planReview, undefined);
+  assert.ok(s.logs.some((l) => /respuesta al propietario sin plan nuevo/.test(l)));
+
+  // Si en su respuesta ajusta el plan, ese plan nuevo sí se valida.
+  s.owner("Ajústalo para que vaya después de Express");
+  s.agent(`Plan ajustado.\n\n${PLAN}\n\nEtapa: PLAN`);
+  await s.run();
+  assert.match(s.sent.at(-1)!, /^Validación del plan \(Redmine #39015\)/);
+  assert.equal(s.models.at(-1), NEON);
+});
+
 test("orquestación: plan que cumple queda para el propietario; entrega con Opus y luego Neon, y el cierre solo si los dos cumplen", async () => {
   const s = scene({ mode: "analisis" }, { model: WORK, analysisModel: PLANNER, planReviewModel: NEON, reviewModel: PLANNER, secondReviewModel: NEON });
   s.agent(`Diagnóstico.\n\n${PLAN}\n\nEtapa: PLAN`);

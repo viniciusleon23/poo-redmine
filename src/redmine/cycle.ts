@@ -652,6 +652,11 @@ export function createCycle(deps: CycleDeps) {
           log(`#${issueId}: PROGRAMADO y su bloque ya terminó → se le pide publicar ahora`);
         }
       }
+    } else if (mark === "PLAN" && cfg.planReviewModel && linked.planAt !== undefined && linked.planReviewed !== linked.planAt && linked.scheduled?.planAt !== linked.planAt && linked.planAt <= (linked.ownerSeenAt ?? 0)) {
+      // El plan pendiente es anterior al último mensaje del propietario: este PLAN solo le contesta una
+      // pregunta. No se valida aquí; lo último que ve es la respuesta (#39193, 01/12/2026: el validador
+      // entró y le enterró la explicación). Un plan nuevo o ajustado, presentado después, sí se valida.
+      log(`#${issueId}: PLAN → respuesta al propietario sin plan nuevo; no entra el validador`);
     } else if (mark === "PLAN" && cfg.planReviewModel && linked.planAt !== undefined && linked.planReviewed !== linked.planAt && linked.scheduled?.planAt !== linked.planAt) {
       const request = await deps.request(issueId, linked);
       await deps.setModel(taskId, cfg.planReviewModel);
