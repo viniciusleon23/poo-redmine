@@ -1373,9 +1373,18 @@ function issueCards(): IssueCard[] {
       kickedAt: linked?.kickedPlan !== undefined && linked.kickedPlan === linked.scheduled?.planAt ? linked.kickedAt : undefined,
       mode: linked?.mode,
       published: linked?.published ? { at: linked.published.at, result: linked.published.result } : undefined,
+      deployed: deployedOf(linked),
     });
   }
   return cards.sort(byTurn);
+}
+
+/** Si ya subió a dev y producción: la marca DESPLEGADO / SIN DESPLIEGUE o la subtarea de publicación entregada. */
+function deployedOf(linked: Linked | undefined): { at: number; none?: boolean } | undefined {
+  if (!linked) return undefined;
+  if (linked.deployed) return linked.deployed;
+  const step = (linked.steps ?? []).filter((x) => x.kind === "publicacion" && x.doneAt !== undefined).pop();
+  return step ? { at: step.doneAt! } : undefined;
 }
 
 /** Las subtareas de la petición para la Agenda: las del plan agendado o, mientras se aprueba, las que propone. */
