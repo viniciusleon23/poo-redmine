@@ -942,3 +942,39 @@ test("si el mismo mensaje trae el plan, Neon lo valida aunque el propietario hay
   await s.run();
   assert.match(s.sent.at(-1)!, /^Validación del plan/);
 });
+
+test("si el propietario cambia de motor, el vigilante lo respeta: los validadores entran y la conversación vuelve a su motor", async () => {
+  const DEVIN = "devin/swe-2-1-max";
+  const s = scene({ mode: "analisis" }, { model: WORK, analysisModel: PLANNER, planReviewModel: NEON, reviewModel: PLANNER, secondReviewModel: NEON });
+  s.agent("Hola.\n\nEtapa: SIN RESPUESTA");
+  await s.run();
+  // El propietario se pasa a Devin desde la app.
+  s.conv.model = DEVIN;
+  s.owner("Revisa esto con Devin");
+  s.agent(`Plan.\n\n${PLAN}\n\nEtapa: PLAN`);
+  await s.run();
+  assert.equal(s.linked.ownerModel, DEVIN);
+  assert.equal(s.models.at(-1), NEON, "el validador del plan entra");
+  s.agent("Veredicto: CUMPLE");
+  await s.run();
+  assert.equal(s.models.at(-1), DEVIN, "y la conversación vuelve a Devin, no a Opus");
+  assert.ok(s.logs.some((l) => /el propietario cambió a devin\/swe-2-1-max/.test(l)));
+});
+
+test("PROGRAMADO con un comentario programado no genera avisos", async () => {
+  const s = scene({ programmed: { notes: "Daniel, ya quedó.", at: Date.parse("2026-12-02T16:00:00Z"), setAt: 1 } });
+  s.agent("Quedó programado.\n\nEtapa: PROGRAMADO");
+  await s.run();
+  await s.run();
+  assert.equal(s.sent.length, 0);
+  assert.ok(s.logs.some((l) => /PROGRAMADO → comentario programado/.test(l)));
+});
+
+test("elegir a mano el mismo modelo que pondría la orquestación es volver a ella", async () => {
+  const s = scene({ mode: "analisis", ownerModel: "devin/swe-2-1-max", modelSet: "devin/swe-2-1-max" }, { model: WORK, analysisModel: PLANNER });
+  s.conv.model = PLANNER;
+  s.agent("Hola.\n\nEtapa: SIN RESPUESTA");
+  await s.run();
+  assert.equal(s.linked.ownerModel, undefined);
+  assert.ok(s.logs.some((l) => /vuelve a la orquestación/.test(l)));
+});

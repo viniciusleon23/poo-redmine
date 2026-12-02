@@ -1042,8 +1042,13 @@ async function attendLinked(listed: Issue, linked: Linked, full?: Issue) {
       // En plena supervisión o con un turno en marcha, espera su turno: no se cruza con el supervisor.
       if (busy || linked.review || linked.pending) linked.outbox = [...(linked.outbox ?? []), text];
       else {
-        const wanted = linked.mode === "analisis" ? (analysisModel ?? model) : model;
-        if (wanted) await poo.setModel(linked.taskId, wanted).catch((err) => log(`#${id}: no pude poner el modelo ${wanted} (${errorText(err)})`));
+        // El motor que eligió el propietario manda; si no eligió, el de la orquestación. Se anota para no tomarlo por cambio suyo.
+        const wanted = linked.ownerModel ?? (linked.mode === "analisis" ? (analysisModel ?? model) : model);
+        if (wanted)
+          await poo.setModel(linked.taskId, wanted).then(
+            () => (linked.modelSet = wanted),
+            (err) => log(`#${id}: no pude poner el modelo ${wanted} (${errorText(err)})`),
+          );
         await send(linked.taskId, text);
       }
       resetCycle(linked);

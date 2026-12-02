@@ -138,6 +138,10 @@ export type Linked = {
   published?: { hash: string; at: number; result: string };
   /** Comentario que el propietario mandó publicar a una hora exacta (texto ya aprobado por él). */
   programmed?: { notes: string; at: number; setAt: number; sending?: number };
+  /** El modelo que el propietario eligió para esta conversación (manda sobre el de la orquestación). */
+  ownerModel?: string;
+  /** El último modelo que puso el vigilante: si la conversación trae otro, lo cambió el propietario. */
+  modelSet?: string;
   /** El último comentario programado que salió (aparte de `published`, que es el del cierre). */
   programmedDone?: { at: number; result: string };
   /** Un comentario programado que no salió: se guarda el texto para no perderlo. */
@@ -315,7 +319,25 @@ export function createCycle(deps: CycleDeps) {
   const { cfg, log, save } = deps;
 
   /** Modelo con el que se atiende la conversación fuera de la supervisión. */
-  const home = (linked: Linked) => (linked.mode === "analisis" && cfg.analysisModel ? cfg.analysisModel : cfg.model);
+  /** El modelo que pondría la orquestación (sin la elección del propietario). */
+  const orchestrated = (linked: Linked) => (linked.mode === "analisis" && cfg.analysisModel ? cfg.analysisModel : cfg.model);
+  // Si el propietario cambió de motor en la conversación (01/12/2026: «si yo me paso a SWE2 es por algo»), ese es la base.
+  const home = (linked: Linked) => linked.ownerModel ?? orchestrated(linked);
+
+  const setModel = async (linked: Linked, taskId: string, model: string) => {
+    try {
+      await deps.setModel(taskId, model);
+      linked.modelSet = model;
+    } catch (err) {
+      // El motor que eligió el propietario ya no está disponible: se vuelve a la orquestación, no se atora.
+      const fallback = orchestrated(linked);
+      if (model !== linked.ownerModel || !fallback || fallback === model) throw err;
+      log(`#${linked.taskId ?? "?"}: el motor elegido ${model} no respondió (${errorText(err)}); vuelvo a ${fallback}`);
+      linked.ownerModel = undefined;
+      await deps.setModel(taskId, fallback);
+      linked.modelSet = fallback;
+    }
+  };
 
   /** La decisión de cierre vigente: la última entre lo que dijo en el chat y lo que eligió en la Agenda. */
   function closeDecision(linked: Linked, snap: Snapshot): OwnerDecision | undefined {
@@ -430,7 +452,7 @@ export function createCycle(deps: CycleDeps) {
       for (const s of linked.steps ?? []) if (s.n < due.step) s.doneAt ??= deps.now();
       linked.kickedStep = due.step;
     }
-    log(`#${issueId}: ${why} → arranque ${due.step !== undefined ? `de la subtarea ${due.step}/${linked.steps?.length ?? "?"} ` : ""}para el agente${cfg.model ? ` con ${cfg.model}` : ""}`);
+    log(`#${issueId}: ${why} → arranque ${due.step !== undefined ? `de la subtarea ${due.step}/${linked.steps?.length ?? "?"} ` : ""}para el agente${home(linked) ? ` con ${home(linked)}` : ""}`);
     await flush(issueId, linked, snap);
   }
 
@@ -440,7 +462,7 @@ export function createCycle(deps: CycleDeps) {
     if (linked.pending.work) linked.mode = "trabajo";
     const model = home(linked);
     if (model && snap.task.model !== model) {
-      await deps.setModel(linked.taskId, model);
+      await setModel(linked, linked.taskId, model);
       log(`#${issueId}: conversación con ${model}`);
     }
     await deps.send(linked.taskId, linked.pending.prompt);
@@ -457,7 +479,19 @@ export function createCycle(deps: CycleDeps) {
   }
 
   /** Avanza la conversación de una incidencia cuando está en pausa. */
-  async function cycle(issueId: string, linked: Linked) {
+  // Un ciclo a la vez por petición: el sondeo y una decisión desde la Agenda no se cruzan.
+  const running = new Map<string, Promise<void>>();
+  function cycle(issueId: string, linked: Linked): Promise<void> {
+    const prev = running.get(issueId) ?? Promise.resolve();
+    const next = prev.then(
+      () => cycleOnce(issueId, linked),
+      () => cycleOnce(issueId, linked),
+    );
+    running.set(issueId, next.catch(() => {}));
+    return next;
+  }
+
+  async function cycleOnce(issueId: string, linked: Linked) {
     if (!linked.taskId) return;
     const taskId = linked.taskId;
     const seen = (await deps.conversations()).get(taskId);
@@ -477,6 +511,17 @@ export function createCycle(deps: CycleDeps) {
     if (!waiting && linked.seenActivity === seen.signature) return;
     const snap = await deps.task(taskId);
     if (isBusy(snap.task.status)) return;
+    // ¿Cambió el propietario de motor? Solo fuera de una revisión (el supervisor y Neon cambian el modelo a propósito).
+    if (snap.task.model && !linked.review && !linked.planReview) {
+      if (linked.modelSet === undefined) linked.modelSet = snap.task.model;
+      else if (snap.task.model !== linked.modelSet) {
+        // Elegir a mano el mismo que pondría la orquestación es volver a ella.
+        linked.ownerModel = snap.task.model === orchestrated(linked) ? undefined : snap.task.model;
+        linked.modelSet = snap.task.model;
+        log(`#${issueId}: el propietario cambió a ${snap.task.model}; ${linked.ownerModel ? "desde aquí es el modelo de la conversación" : "vuelve a la orquestación"}`);
+        save();
+      }
+    }
     const assistants = snap.messages.filter((m) => m.role === "assistant");
 
     // 1. Supervisión en curso: esperar a que termine y decidir qué sigue.
@@ -490,7 +535,7 @@ export function createCycle(deps: CycleDeps) {
       // Cumple para el supervisor: entra el segundo validador antes de llegar al cierre.
       if (next === "close" && cfg.secondReviewModel && review.validator !== 2) {
         const request = await deps.request(issueId, linked);
-        await deps.setModel(taskId, cfg.secondReviewModel);
+        await setModel(linked, taskId, cfg.secondReviewModel);
         const startedAt = deps.now();
         await deps.send(taskId, reviewPrompt({ issueId, kind: review.kind, request, plan: review.kind === "trabajo" ? linked.plan : undefined, preview: review.preview, second: review.second, validator: 2 }));
         linked.review = { ...review, startedAt, validator: 2 };
@@ -535,7 +580,7 @@ export function createCycle(deps: CycleDeps) {
         log(`#${issueId}: validación del plan con observaciones → el planificador lo ajusta (${linked.planFixes}/1)`);
       } else {
         const model = home(linked);
-        if (model) await deps.setModel(taskId, model);
+        if (model) await setModel(linked, taskId, model);
         log(`#${issueId}: validación del plan terminada (${verdict ?? "sin veredicto"}) → espera la aprobación del propietario`);
       }
       save();
@@ -545,7 +590,7 @@ export function createCycle(deps: CycleDeps) {
     if (await flush(issueId, linked, snap)) return;
     if (linked.outbox?.length) {
       const model = home(linked);
-      if (model && snap.task.model !== model) await deps.setModel(taskId, model);
+      if (model && snap.task.model !== model) await setModel(linked, taskId, model);
       for (const text of linked.outbox) await deps.send(taskId, text);
       log(`#${issueId}: ${linked.outbox.length} mensaje(s) pendiente(s) entregado(s)`);
       linked.outbox = [];
@@ -643,7 +688,7 @@ export function createCycle(deps: CycleDeps) {
         linked.kind = kind;
         const request = await deps.request(issueId, linked);
         const second = (linked.reviews ?? 0) > 0;
-        await deps.setModel(taskId, cfg.reviewModel);
+        await setModel(linked, taskId, cfg.reviewModel);
         const startedAt = deps.now();
         await deps.send(taskId, reviewPrompt({ issueId, kind, request, plan: kind === "trabajo" ? linked.plan : undefined, preview, second }));
         linked.review = { startedAt, kind, second, preview, validator: 1 };
@@ -652,6 +697,9 @@ export function createCycle(deps: CycleDeps) {
       }
     } else if (PUBLISHES.has(mark)) {
       await publishIfFinal(issueId, linked, snap, mark);
+    } else if (mark === "PROGRAMADO" && linked.programmed && closeDecision(linked, snap) !== "PROGRAMAR" && closeDecision(linked, snap) !== "FINALIZAR") {
+      // Cerró confirmando un comentario programado por el propietario: lo publica el vigilante a su hora.
+      log(`#${issueId}: PROGRAMADO → comentario programado para ${new Date(linked.programmed.at).toISOString()}`);
     } else if (mark === "PROGRAMADO") {
       const decision = closeDecision(linked, snap);
       if (decision !== "PROGRAMAR" && decision !== "FINALIZAR") {
@@ -676,7 +724,7 @@ export function createCycle(deps: CycleDeps) {
       log(`#${issueId}: PLAN → respuesta al propietario sin plan nuevo; no entra el validador`);
     } else if (mark === "PLAN" && cfg.planReviewModel && linked.planAt !== undefined && linked.planReviewed !== linked.planAt && linked.scheduled?.planAt !== linked.planAt) {
       const request = await deps.request(issueId, linked);
-      await deps.setModel(taskId, cfg.planReviewModel);
+      await setModel(linked, taskId, cfg.planReviewModel);
       const startedAt = deps.now();
       await deps.send(taskId, planReviewPrompt({ issueId, request, plan: linked.plan, fixed: (linked.planFixes ?? 0) > 0 }));
       linked.planReview = { startedAt, planAt: linked.planAt };
