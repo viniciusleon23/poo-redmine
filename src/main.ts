@@ -84,6 +84,10 @@ const need = (name: string) => {
 };
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const redmineUrl = need("REDMINE_URL").replace(/\/+$/, "");
+// Enlace a la petición que se guarda en los bloques de la agenda. La agenda solo acepta https y desde
+// el 01/12/2026 Redmine vive en https://wscapnet.com.mx:4010 (el http de REDMINE_URL redirige ahí):
+// con el enlace viejo rechazaba apartar el tiempo («El enlace debe empezar con https://», #39193).
+const issueLinkBase = (process.env.REDMINE_ENLACE_URL ?? redmineUrl).replace(/\/+$/, "");
 const apiKey = process.env.REDMINE_API_KEY;
 const redmine = createRedmine({
   url: redmineUrl,
@@ -227,7 +231,7 @@ const planner: Planner | undefined = agendaApi
       save: () => writeJson(agendaFile, plannerState),
       log,
       uuid: randomUUID,
-      issueUrl: (id) => redmine.issueUrl(id),
+      issueUrl: (id) => `${issueLinkBase}/issues/${id}`,
       tiedBlocks,
     })
   : undefined;
