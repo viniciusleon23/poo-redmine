@@ -33,6 +33,7 @@ function scene(
   let fetches = 0;
   let preview: Approved | undefined;
   let publishFails = false;
+  let officeOpen = true;
   const scheduled: string[] = [];
   const orders: unknown[] = [];
   const kinds: string[] = [];
@@ -79,6 +80,7 @@ function scene(
     people: [{ key: "daniel", name: "Daniel" }],
     stepDue: agenda?.stepStarted ? (_issue, l) => [...(l.steps ?? [])].find((x) => x.n > (l.kickedStep ?? 0) && x.n <= agenda.stepStarted!())?.n : undefined,
     stepKickoff: agenda?.stepStarted ? async (_issue, l, n) => `Aviso del vigilante: empezó el bloque de la subtarea ${n} de ${l.steps?.length} de #39015.` : undefined,
+    redmineOpen: () => ({ open: officeOpen, next: officeOpen ? undefined : clock + 3_600_000 }),
     save: () => {},
     log: (line) => logs.push(line),
     now: () => tick(),
@@ -96,6 +98,7 @@ function scene(
       preview = notes === undefined ? undefined : { hash: hashOf(notes), notes, attachments: [], at: tick() };
     },
     failPublish: (v: boolean) => (publishFails = v),
+    setOffice: (open: boolean) => (officeOpen = open),
     wait: (ms: number) => (clock += ms),
   };
 }
@@ -905,4 +908,37 @@ test("la Agenda sabe si ya subió a dev y producción: DESPLEGADO o SIN DESPLIEG
   t.agent("No había código que subir.\n\nEtapa: SIN DESPLIEGUE");
   await t.run();
   assert.equal(t.linked.deployed?.none, true);
+});
+
+
+test("candado de horario: con Finalizar fuera de horario el comentario espera a la jornada y sale una sola vez", async () => {
+  const s = scene();
+  s.agent(`Diagnóstico.\n\n${PLAN}\n\nEtapa: PLAN`);
+  await s.run();
+  s.setPreview("Hola Hugo, ya quedó. 🐼");
+  s.agent("Hecho.\n\nEtapa: EJECUTADO", answered("Aprobar"));
+  await s.run();
+  s.agent("Veredicto: CUMPLE");
+  await s.run();
+  s.setOffice(false);
+  s.agent("Subí a main.\n\nEtapa: DESPLEGADO", answered("Finalizar"));
+  await s.run();
+  await s.run();
+  assert.equal(s.published.length, 0, "a las 21:00 no sale nada a Redmine");
+  assert.equal(s.linked.hold?.mark, "DESPLEGADO");
+  assert.ok(s.logs.some((l) => /fuera de horario; el comentario sale/.test(l)));
+  s.setOffice(true);
+  await s.run();
+  assert.equal(s.published.length, 1, "a las 9:00 sale");
+  await s.run();
+  assert.equal(s.published.length, 1, "una sola vez");
+});
+
+test("si el mismo mensaje trae el plan, Neon lo valida aunque el propietario haya escrito antes", async () => {
+  const s = scene({ mode: "analisis" }, { model: WORK, analysisModel: PLANNER, planReviewModel: NEON, reviewModel: PLANNER, secondReviewModel: NEON });
+  s.owner("Hazme el plan, por favor");
+  s.agent(`Plan.\n\n${PLAN}\n\nEtapa: PLAN`);
+  s.owner("¿y cuánto tarda?");
+  await s.run();
+  assert.match(s.sent.at(-1)!, /^Validación del plan/);
 });

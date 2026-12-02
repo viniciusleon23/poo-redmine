@@ -50,7 +50,7 @@ import type { Mention, MentionState } from "./redmine/mentions.ts";
 import { parseOrder, stepSubject, stepsMinutes } from "./redmine/steps.ts";
 import type { Step } from "./redmine/steps.ts";
 import { QuickError, parseQuick } from "./agenda/quick.ts";
-import { dateKey, inWorkHours, parseClock, zonedMs } from "./agenda/slots.ts";
+import { dateKey, inWorkHours, nextWorkStart, parseClock, redmineHours, zonedMs } from "./agenda/slots.ts";
 import type { WorkWeek } from "./agenda/slots.ts";
 import { Poo } from "./poo.ts";
 import { createRedmine, fieldValue, lastJournalId, notesFromOthers } from "./redmine/api.ts";
@@ -147,6 +147,9 @@ const week: WorkWeek = (() => {
     days: (process.env.AGENDA_DIAS ?? "1,2,3,4,5").split(",").map(Number).filter((d) => d >= 1 && d <= 7),
   };
 })();
+/** Horario en que se escribe en Redmine: lunes a viernes 9:00–18:00, fijo (regla del propietario, 30/11 y 01/12/2026). */
+const office = redmineHours(week.timeZone);
+const redmineOpen = (now = Date.now()) => inWorkHours(now, office);
 const defaultMinutes = Math.round(Number(process.env.AGENDA_HORAS_POR_DEFECTO ?? 2) * 60);
 const subtaskTracker = process.env.REDMINE_SUBTASK_TRACKER ?? "Subtarea";
 /**
@@ -282,6 +285,8 @@ const RELATIVES_TTL_MS = 10 * 60_000;
  * movimiento que ya se está atendiendo. Devuelve el resultado para el prompt.
  */
 async function pickUp(issue: Issue): Promise<string> {
+  // Fuera de horario no se escribe nada en Redmine (ni estado ni acuse).
+  if (!redmineOpen()) return `sin cambio fuera de horario: sigue en «${issue.status.name}»`;
   // El tipo «Subtarea» no tiene «En análisis o en revisión»: si Redmine no lo ofrece, no se intenta.
   const allowed = issue.allowed_statuses?.length ? issue.allowed_statuses.some((s) => same(s.name, pickupStatus)) : true;
   const changeStatus = Boolean(pickupStatus) && allowed && pickupFrom.some((n) => same(n, issue.status.name));
@@ -552,13 +557,31 @@ async function stepKickoff(issueId: string, linked: Linked, n: number): Promise<
   });
 }
 
+/** La subtarea del frontal que se aplazó por ser fuera de horario: se crea en cuanto abre la jornada. */
+async function retryFront(id: string, linked: Linked) {
+  const pending = Object.entries(linked.front ?? {}).filter(([, e]) => e.deferred && !e.subtaskId);
+  if (!pending.length) return;
+  const front = parseFront(linked.plan ?? "", frontPeople);
+  const issue = await redmine.detail(Number(id));
+  for (const [key] of pending) {
+    const person = front.people.find((p) => p.key === key);
+    if (!person) continue;
+    const result = await involveFront(issue, linked, person, front.detail, Date.now());
+    if (result) log(`#${id}: ${result}`);
+  }
+}
+
 /** Subtarea en Redmine y sesión en la agenda para quien del frontal nombra el plan. Una vez por persona. */
 async function involveFront(issue: Issue, linked: Linked, person: FrontPerson, detail: string, after: number): Promise<string> {
   linked.front ??= {};
   const entry = (linked.front[person.key] ??= {});
   const out: string[] = [];
   entry.error = undefined;
-  if (!entry.subtaskId) {
+  if (!entry.subtaskId && !redmineOpen()) {
+    entry.deferred = true;
+    out.push(`la subtarea de ${person.name} se crea en Redmine a las 9:00 (fuera de horario)`);
+  } else if (!entry.subtaskId) {
+    entry.deferred = undefined;
     try {
       const members = await redmine.projectMembers(issue.project.id);
       const hint = person.redmine.toLowerCase().replace(/\.$/, "");
@@ -855,6 +878,10 @@ const { cycle, resetCycle, decide, kickReady } = createCycle({
   publish,
   schedule: planner ? schedule : undefined,
   publishGate: planner ? (issueId) => planner.gate(issueId) : undefined,
+  redmineOpen: () => {
+    const now = Date.now();
+    return { open: redmineOpen(now), next: nextWorkStart(now, office) };
+  },
   workStarted: planner ? (issueId) => planner.workStarted(issueId) : undefined,
   kickoff: planner ? kickoff : undefined,
   closeTiming: planner ? closeTiming : undefined,
@@ -1109,7 +1136,7 @@ async function startScheduled(only?: string) {
   if (!planner) return;
   // Pasar a «En curso» escribe en Redmine (estado y comentario): espera a la jornada. El tiempo ya
   // quedó apartado en la agenda; lo de Redmine sale a las 9:00 del siguiente día hábil.
-  if (!inWorkHours(Date.now(), week)) return;
+  if (!redmineOpen()) return;
   for (const [id, linked] of Object.entries(state.issues)) {
     if (only !== undefined && id !== only) continue;
     if (!linked.taskId || linked.gone || linked.closedNoted || !linked.scheduled) continue;
@@ -1138,7 +1165,8 @@ async function agendaTick() {
     if (!linked.taskId || linked.gone || linked.closedNoted || !linked.scheduled) continue;
     // Las subtareas del plan, en Redmine, y las fechas de la petición siguen a la agenda; en Redmine
     // solo dentro de la jornada (lo que se recorra de noche se refleja a las 9:00).
-    if (inWorkHours(Date.now(), week)) {
+    if (redmineOpen()) {
+      await retryFront(id, linked).catch((err) => log(`#${id}: subtarea del frontal pendiente (${errorText(err)})`));
       await stepSubtasks(id, linked).catch((err) => log(`#${id}: subtareas pendientes (${errorText(err)})`));
       await syncDates(id, linked).catch((err) => log(`#${id}: no pude poner al día sus fechas en Redmine (${errorText(err)})`));
     }
