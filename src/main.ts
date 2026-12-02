@@ -51,6 +51,8 @@ import { parseOrder, stepSubject, stepsMinutes } from "./redmine/steps.ts";
 import type { Step } from "./redmine/steps.ts";
 import { QuickError, parseQuick } from "./agenda/quick.ts";
 import { dateKey, inWorkHours, nextWorkStart, parseClock, redmineHours, zonedMs } from "./agenda/slots.ts";
+import { internalTimeline, moveBefore } from "./agenda/internal.ts";
+import type { InternalJob, InternalPlan } from "./agenda/internal.ts";
 import type { WorkWeek } from "./agenda/slots.ts";
 import { Poo } from "./poo.ts";
 import { createRedmine, fieldValue, lastJournalId, notesFromOthers } from "./redmine/api.ts";
@@ -209,6 +211,8 @@ type State = {
   starts?: Record<string, number>;
   /** El flujo con agenda ya se aplicó a las conversaciones que existían. */
   agendaFlow?: boolean;
+  /** Orden interno de Poo (01/12/2026): lo decide el propietario; la agenda externa es referencia. */
+  internalOrder?: number[];
   issues: Record<string, Linked>;
 };
 
@@ -505,7 +509,7 @@ const hourOrDay = (t: number, now = Date.now()) => (dateKey(t, week.timeZone) ==
 
 /** Si a la petición le queda bloque por delante: a qué hora termina y qué hora es (para el recordatorio del cierre). */
 function closeTiming(issueId: string): CloseTiming {
-  const gate = planner?.gate(issueId);
+  const gate = planner ? publishGate(issueId) : undefined;
   if (!gate?.wait || !gate.until) return undefined;
   return { until: hourOrDay(gate.until), now: hour(Date.now()) };
 }
@@ -513,13 +517,82 @@ function closeTiming(issueId: string): CloseTiming {
 /** El arranque para el agente cuando empieza su bloque: el plan aprobado y cómo ejecutarlo. */
 async function kickoff(issueId: string, linked: Linked): Promise<string> {
   const issue = known.get(issueId) ?? (await redmine.detail(Number(issueId)));
-  const work = planner?.workPlan(issueId);
+  const work = internalPlan(issueId) ?? planner?.workPlan(issueId);
   return kickoffPrompt({ issueId, author: issue.author.name, commentTool, plan: linked.plan, until: work ? hourOrDay(work.end) : undefined });
 }
 
 const personName = (key?: string) => frontPeople.find((p) => p.key === key)?.name;
 
-/** Las subtareas de la petición con su bloque al día (lo que diga la agenda manda sobre lo guardado). */
+// ---------- orden interno ----------
+// El propietario manda el orden (01/12/2026): «si te digo que mañana a las 9, me recorres todo».
+// La agenda externa es referencia: ahí se aparta tiempo donde quepa, pero no deja mover lo ligado
+// a una petición. Poo arranca, entrega y fecha según este orden.
+
+/** Peticiones con trabajo por delante, en el orden del propietario (lo nuevo se suma al final, por su inicio en la agenda). */
+function internalOrder(): number[] {
+  const live = Object.entries(state.issues)
+    .filter(([id, l]) => l.taskId && l.scheduled && !l.gone && !l.closedNoted && remainingSteps(id, l).length)
+    .map(([id]) => Number(id));
+  const byAgenda = (id: number) => planner?.workPlan(id)?.start ?? Number.MAX_SAFE_INTEGER;
+  const kept = (state.internalOrder ?? []).filter((id) => live.includes(id));
+  const added = live.filter((id) => !kept.includes(id)).sort((a, b) => byAgenda(a) - byAgenda(b));
+  return [...kept, ...added];
+}
+
+/** Lo que le queda a la petición: sus subtareas sin entregar, o su trabajo apartado si no tiene subtareas. */
+function remainingSteps(issueId: string, linked: Linked): InternalJob["steps"] {
+  const now = Date.now();
+  if (linked.steps?.length) {
+    // Las juntas con el frontal que no son subtarea del plan (p. ej. las de Gigdem) también se quedan a su hora.
+    const stepSessions = new Set(linked.steps.filter((x) => x.kind === "junta").map((x) => x.n));
+    const meetings = (planner?.activitiesOf(issueId) ?? [])
+      .filter((a) => a.kind === "sesion" && a.state !== "cancelada" && a.end > now && !(a.step !== undefined && stepSessions.has(a.step)))
+      .map((a, i) => ({ n: 100_000 + i, minutes: Math.round((a.end - a.start) / 60_000), fixed: { start: a.start, end: a.end } }));
+    return [...linked.steps]
+      .sort((a, b) => a.n - b.n)
+      .filter((x) => x.doneAt === undefined)
+      .map((x) => {
+        // Una junta con alguien se queda a su hora (la de la agenda).
+        if (x.kind === "junta" && x.person && x.start !== undefined && x.end !== undefined) return { n: x.n, minutes: x.minutes, fixed: { start: x.start, end: x.end } };
+        // La que está en marcha: lo que le falta desde que empezó.
+        const running = x.n === linked.kickedStep && x.start !== undefined && x.start <= now;
+        const minutes = running ? Math.max(15, x.minutes - Math.round((now - x.start!) / 60_000)) : x.minutes;
+        return { n: x.n, minutes };
+      })
+      .concat(meetings);
+  }
+  const left = (planner?.activitiesOf(issueId) ?? []).filter((a) => a.kind === "trabajo" && a.state !== "cancelada" && a.end > now);
+  const minutes = left.reduce((n, a) => n + Math.round((a.end - Math.max(a.start, now)) / 60_000), 0);
+  return minutes > 0 ? [{ minutes }] : [];
+}
+
+/** El horario interno de todas las peticiones en cola. */
+function internalPlans(): Map<number, InternalPlan> {
+  const order = internalOrder();
+  const jobs = order.map((id) => ({ issueId: id, steps: remainingSteps(String(id), state.issues[String(id)]!) }));
+  return new Map(internalTimeline(jobs, Date.now(), week).map((p) => [p.issueId, p]));
+}
+const internalPlan = (issueId: number | string) => internalPlans().get(Number(issueId));
+
+/** ¿Ya le toca empezar según el orden interno? Sin plan interno, lo que diga la agenda. */
+function workStarted(issueId: string): boolean {
+  const p = internalPlan(issueId);
+  return p ? p.start <= Date.now() : Boolean(planner?.workStarted(issueId));
+}
+
+/** «A su hora»: el cierre espera al final del trabajo según el orden interno. */
+function publishGate(issueId: string): { wait: boolean; until?: number } {
+  if (!planner) return { wait: false };
+  if (planner.state.released[issueId]) return { wait: false };
+  const linked = state.issues[issueId];
+  const p = internalPlan(issueId);
+  if (p) return p.end > Date.now() ? { wait: true, until: p.end } : { wait: false };
+  // En el orden interno y sin nada por delante: ya terminó su tiempo.
+  if (linked?.scheduled) return { wait: false };
+  return planner.gate(issueId);
+}
+
+/** Las subtareas de la petición con su horario al día: el del orden interno; la agenda, para las juntas. */
 function refreshSteps(issueId: string, linked: Linked): boolean {
   if (!planner || !linked.steps?.length) return false;
   const windows = planner.stepWindows(issueId);
@@ -530,6 +603,20 @@ function refreshSteps(issueId: string, linked: Linked): boolean {
       step.start = w.start;
       step.end = w.end;
       changed = true;
+    }
+  }
+  const internal = internalPlan(issueId);
+  if (internal) {
+    for (const step of linked.steps) {
+      if (step.doneAt !== undefined || step.kind === "junta") continue;
+      // La que ya arrancó conserva su inicio.
+      if (step.n === linked.kickedStep && step.start !== undefined && step.start <= Date.now()) continue;
+      const w = internal.steps.get(step.n);
+      if (w && (step.start !== w.start || step.end !== w.end)) {
+        step.start = w.start;
+        step.end = w.end;
+        changed = true;
+      }
     }
   }
   return changed;
@@ -667,6 +754,9 @@ async function schedule(issueId: string, linked: Linked): Promise<string> {
     linked.kickedStep = undefined;
     out.push(`${duration(minutes)} de trabajo${estimated ? "" : " (el plan no traía tiempo estimado; se usó el de por defecto)"}: ${placed.created.map(span).join(" y ")}`);
   }
+  // Orden interno: entra antes de la que dijo el plan o el propietario; si no, al final (o donde ya estaba).
+  const current = internalOrder();
+  state.internalOrder = before !== undefined ? moveBefore(current, issue.id, before) : current.includes(issue.id) ? current : [...current, issue.id];
   if (placed.moved.length) {
     const ids = [...new Set(placed.moved.map((m) => m.activity.issueId))];
     out.push(`entra antes de #${before}; se recorre ${ids.map((id) => `#${id} (ahora termina ${clock(planner.workPlan(id)?.end ?? 0)})`).join(", ")}`);
@@ -792,7 +882,8 @@ async function moveStep(step: Step, status: string, notes: string, fields: Recor
  */
 async function syncDates(issueId: string, linked: Linked) {
   if (!planner || !linked.scheduled || linked.startedPlan !== linked.scheduled.planAt || linked.published?.at && linked.published.at > linked.scheduled.at) return;
-  const work = planner.workPlan(issueId);
+  // La fecha fin sigue al orden interno (lo que Poo de verdad va a entregar); sin él, a la agenda.
+  const work = internalPlan(issueId) ?? planner.workPlan(issueId);
   if (!work) return;
   const due = dateKey(work.end - 1, week.timeZone);
   const hours = Math.round((work.minutes / 60) * 100) / 100;
@@ -877,12 +968,12 @@ const { cycle, resetCycle, decide, kickReady } = createCycle({
   readPreview,
   publish,
   schedule: planner ? schedule : undefined,
-  publishGate: planner ? (issueId) => planner.gate(issueId) : undefined,
+  publishGate: planner ? (issueId) => publishGate(issueId) : undefined,
   redmineOpen: () => {
     const now = Date.now();
     return { open: redmineOpen(now), next: nextWorkStart(now, office) };
   },
-  workStarted: planner ? (issueId) => planner.workStarted(issueId) : undefined,
+  workStarted: planner ? (issueId) => workStarted(issueId) : undefined,
   kickoff: planner ? kickoff : undefined,
   closeTiming: planner ? closeTiming : undefined,
   people: frontPeople,
@@ -1144,7 +1235,7 @@ async function startScheduled(only?: string) {
     // Sin tiempo apartado vigente (el bloque se quitó o se canceló) no hay nada que declarar en Redmine.
     if (!planner.workPlan(id)) continue;
     // Lo agendado antes de este flujo (sin aprobación registrada) conserva la regla anterior: al empezar su bloque.
-    if (linked.planApproved !== linked.scheduled.planAt && !planner.workStarted(id)) continue;
+    if (linked.planApproved !== linked.scheduled.planAt && !workStarted(id)) continue;
     await startIssue(id, linked).then(
       (what) => what && log(`#${id}: plan aprobado y agendado → ${what}`),
       (err) => log(`#${id}: plan agendado pero no pude pasarla a «${START_STATUS}» (${errorText(err)}); reintento en el siguiente sondeo`),
@@ -1585,20 +1676,51 @@ function serveAgenda() {
     },
     setComment: async (issueId, notes) => setComment(issueId, notes),
     reserve,
-    queue: () => planner.queue(),
+    // La cola que ve el propietario: el orden interno, con su horario; lo ligado en la agenda externa, como dato.
+    queue: () => {
+      const plans = internalPlans();
+      const external = new Map(planner.queue().map((q) => [q.issueId, q]));
+      return internalOrder()
+        .filter((id) => plans.has(id))
+        .map((id) => {
+          const p = plans.get(id)!;
+          const ext = external.get(id);
+          const acts = planner.activitiesOf(id);
+          const known_ = known.get(String(id));
+          return {
+            issueId: id,
+            subject: known_?.subject ?? acts[0]?.subject ?? `#${id}`,
+            priority: known_?.priority.name ?? acts[0]?.priority ?? "",
+            minutes: p.minutes,
+            start: p.start,
+            end: p.end,
+            movableMinutes: p.minutes,
+            tiedMinutes: ext?.tiedMinutes,
+          };
+        });
+    },
     /** «Va antes»: adelanta una petición ya apartada y recorre lo demás, en la agenda y en Redmine. */
     prioritize: async (issueId, before) => {
-      const placed = await planner.prioritize(issueId, before);
-      const ids = [...new Set(placed.moved.map((m) => m.activity.issueId))];
-      for (const id of [issueId, ...ids]) {
+      // Manda el orden interno: Poo lo trabaja antes, se deje o no mover la agenda externa.
+      const order = internalOrder();
+      if (!order.includes(issueId)) throw new PlanError("no_encontrada", `#${issueId} no tiene un plan agendado.`);
+      state.internalOrder = moveBefore(order, issueId, before);
+      // La agenda externa, como referencia: se intenta recorrer; si no deja, se dice y ya.
+      const external = await planner.prioritize(issueId, before).then(
+        (placed) => (placed.notes.length ? `en la agenda externa: ${placed.notes.join("; ")}` : "la agenda externa también se recorrió"),
+        (err) => `la agenda externa no se movió (${errorText(err)}); queda como referencia`,
+      );
+      const plans = internalPlans();
+      for (const id of state.internalOrder) {
         const linked = state.issues[String(id)];
         if (!linked) continue;
         linked.datesSig ??= "";
         refreshSteps(String(id), linked);
       }
       save();
-      const span0 = planner.workPlan(issueId);
-      const done = `#${issueId} va antes de #${before}${span0 ? `: ${clock(span0.start)} → ${clock(span0.end)}` : ""}${ids.length ? `; se recorre ${ids.map((id) => `#${id} (termina ${clock(planner.workPlan(id)?.end ?? 0)})`).join(", ")}` : ""}${placed.notes.length ? `. Ojo: ${placed.notes.join("; ")}` : ""}.`;
+      const mine = plans.get(issueId);
+      const after = state.internalOrder.slice(state.internalOrder.indexOf(issueId) + 1).filter((id) => plans.has(id));
+      const done = `#${issueId} va antes de #${before}${mine ? `: empieza ${clock(mine.start)} y termina ${clock(mine.end)}` : ""}${after.length ? `; se recorre ${after.map((id) => `#${id} (termina ${clock(plans.get(id)!.end)})`).join(", ")}` : ""}. ${external[0]!.toUpperCase()}${external.slice(1)}.`;
       log(`«Va antes» del propietario: ${done}`);
       return done;
     },
