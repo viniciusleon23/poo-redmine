@@ -97,7 +97,7 @@ export type Linked = {
   /** Plan (`scheduled.planAt`) para el que ya se hizo el paso a «En curso»: no se repite. */
   startedPlan?: number;
   /** Subtareas y sesiones ya creadas para el frontal, por persona: no se repiten. */
-  front?: Record<string, { subtaskId?: number; sessions?: number; error?: string }>;
+  front?: Record<string, { subtaskId?: number; sessions?: number; error?: string; deferred?: boolean }>;
   /** Cierre listo que espera al final del bloque agendado para publicarse. */
   hold?: { mark: StageMark; until?: number; since: number };
   /** Momento del mensaje con la última marca atendida: lo anterior ya no cuenta. */
@@ -198,6 +198,8 @@ export interface CycleDeps {
   schedule?(issueId: string, linked: Linked): Promise<string>;
   /** ¿Le queda tiempo agendado a la petición? (`until`: cuándo termina su bloque). */
   publishGate?(issueId: string): { wait: boolean; until?: number };
+  /** ¿Se puede escribir en Redmine ahora (lunes a viernes 9:00–18:00)? Si no, cuándo. */
+  redmineOpen?(): { open: boolean; next?: number };
   /** ¿Ya empezó el bloque de trabajo de la petición? */
   workStarted?(issueId: string): boolean;
   /** El mensaje de arranque para el agente (el plan aprobado y cómo ejecutarlo). */
@@ -347,6 +349,13 @@ export function createCycle(deps: CycleDeps) {
       linked.hold = { mark, until: gate.until, since: linked.hold?.since ?? deps.now() };
       return;
     }
+    // Candado de horario: el comentario y el cambio de estado esperan a la jornada (lunes a viernes 9:00–18:00).
+    const office = deps.redmineOpen?.();
+    if (office && !office.open) {
+      if (!linked.hold || linked.hold.until !== office.next) log(`#${issueId}: ${mark} fuera de horario; el comentario sale ${office.next ? new Date(office.next).toISOString() : "en la siguiente jornada"}`);
+      linked.hold = { mark, until: office.next, since: linked.hold?.since ?? deps.now() };
+      return;
+    }
     linked.hold = undefined;
     try {
       const result = await deps.publish(issueId, approved, snap.task.directory, kind);
@@ -457,7 +466,7 @@ export function createCycle(deps: CycleDeps) {
       return;
     }
     // Un cierre en espera se revisa en cada sondeo, pero sin pedir el historial hasta que toque publicar.
-    const holdReady = Boolean(linked.hold) && !deps.publishGate?.(issueId).wait;
+    const holdReady = Boolean(linked.hold) && !deps.publishGate?.(issueId).wait && deps.redmineOpen?.().open !== false;
     const waiting = Boolean(linked.review || linked.planReview || linked.pending || linked.outbox?.length || holdReady || kickReady(issueId, linked) || (linked.scheduleRetry && unscheduled(linked)));
     if (!waiting && linked.seenActivity === seen.signature) return;
     const snap = await deps.task(taskId);
@@ -654,7 +663,7 @@ export function createCycle(deps: CycleDeps) {
           log(`#${issueId}: PROGRAMADO y su bloque ya terminó → se le pide publicar ahora`);
         }
       }
-    } else if (mark === "PLAN" && cfg.planReviewModel && linked.planAt !== undefined && linked.planReviewed !== linked.planAt && linked.scheduled?.planAt !== linked.planAt && linked.planAt <= (linked.ownerSeenAt ?? 0)) {
+    } else if (mark === "PLAN" && cfg.planReviewModel && linked.planAt !== undefined && linked.planReviewed !== linked.planAt && linked.scheduled?.planAt !== linked.planAt && linked.planAt !== marked.m.createdAt && linked.planAt <= (linked.ownerSeenAt ?? 0)) {
       // El plan pendiente es anterior al último mensaje del propietario: este PLAN solo le contesta una
       // pregunta. No se valida aquí; lo último que ve es la respuesta (#39193, 01/12/2026: el validador
       // entró y le enterró la explicación). Un plan nuevo o ajustado, presentado después, sí se valida.

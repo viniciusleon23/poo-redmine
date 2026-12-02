@@ -15,3 +15,12 @@ test("horario laboral: lunes a viernes de 9:00 a 18:00 en la zona de la agenda",
   assert.equal(inWorkHours(at(2, 18, 0), week), false, "a las 18:00 ya no");
   assert.equal(inWorkHours(at(5, 11, 0), week), false, "sábado");
 });
+
+test("la regla de Redmine es fija aunque la jornada de la agenda cambie, y dice cuándo reabre", async () => {
+  const { redmineHours, nextWorkStart } = await import("../src/agenda/slots.ts");
+  const office = redmineHours(MX);
+  assert.equal(inWorkHours(at(1, 21, 50), office), false);
+  assert.equal(nextWorkStart(at(1, 21, 50), office), at(2, 9, 0), "martes 21:50 → miércoles 9:00");
+  assert.equal(nextWorkStart(at(4, 18, 30), office), at(7, 9, 0), "viernes 18:30 → lunes 9:00");
+  assert.equal(nextWorkStart(at(2, 10, 0), office), at(2, 10, 0), "en horario: ahora");
+});

@@ -121,6 +121,15 @@ export function workWindows(from: number, to: number, week: WorkWeek): Interval[
  */
 export const inWorkHours = (ms: number, week: WorkWeek) => workWindows(ms, ms + MINUTE, week).some((w) => w.start <= ms);
 
+/** La regla del propietario para Redmine, fija (no sigue a la jornada configurada de la agenda). */
+export const redmineHours = (timeZone: string): WorkWeek => ({ timeZone, startMinute: 540, endMinute: 1080, days: [1, 2, 3, 4, 5] });
+
+/** Cuándo se puede volver a escribir en Redmine: ahora si es horario; si no, el inicio de la siguiente jornada. */
+export function nextWorkStart(ms: number, week: WorkWeek): number | undefined {
+  if (inWorkHours(ms, week)) return ms;
+  return workWindows(ms, ms + 8 * DAY, week).find((w) => w.start >= ms)?.start;
+}
+
 /** Une intervalos que se tocan o se enciman. */
 export function merge(intervals: Interval[]): Interval[] {
   const sorted = intervals.filter((i) => i.end > i.start).sort((a, b) => a.start - b.start);

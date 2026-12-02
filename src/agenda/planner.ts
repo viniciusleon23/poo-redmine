@@ -123,6 +123,8 @@ export interface QueueEntry {
   end: number;
   /** Lo que aún no empieza y la agenda deja recorrer. */
   movableMinutes: number;
+  /** Trabajo sin empezar ligado a la petición en la agenda (la API no lo mueve ni lo quita). */
+  tiedMinutes?: number;
 }
 
 /** Elemento de la vista: una actividad de Poo o algo que ya estaba en la agenda. */
@@ -461,6 +463,8 @@ export function createPlanner(deps: PlannerDeps) {
           start: Math.min(...list.map((a) => a.start)),
           end: Math.max(...list.map((a) => a.end)),
           movableMinutes: list.filter((a) => shiftable(a, now)).reduce((n, a) => n + Math.round((a.end - a.start) / MINUTE), 0),
+          // Trabajo sin empezar que la agenda tiene ligado a la petición: solo lo libera el gerente.
+          tiedMinutes: list.filter((a) => a.kind === "trabajo" && a.start > now && a.remote?.type === "bloque" && !a.remote.libre).reduce((n, a) => n + Math.round((a.end - a.start) / MINUTE), 0),
         }))
         .sort((a, b) => a.start - b.start);
     },
