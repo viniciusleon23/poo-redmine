@@ -894,3 +894,15 @@ test("sin validador del plan ni segundo validador, el flujo es el de siempre", a
   await s.run();
   assert.match(s.sent.at(-1)!, /^El supervisor confirmó/);
 });
+
+test("la Agenda sabe si ya subió a dev y producción: DESPLEGADO o SIN DESPLIEGUE quedan guardados", async () => {
+  const s = scene();
+  s.agent("Subí a dev y a producción y verifiqué los dos despliegues.\n\nEtapa: DESPLEGADO");
+  await s.run();
+  assert.ok(s.linked.deployed?.at);
+  assert.equal(s.linked.deployed?.none, undefined);
+  const t = scene();
+  t.agent("No había código que subir.\n\nEtapa: SIN DESPLIEGUE");
+  await t.run();
+  assert.equal(t.linked.deployed?.none, true);
+});

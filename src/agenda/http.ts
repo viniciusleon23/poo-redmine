@@ -104,6 +104,8 @@ export interface IssueCard {
   mode?: "analisis" | "trabajo";
   /** Qué quedó publicado en Redmine, en una línea. */
   published?: { at: number; result: string };
+  /** Subió a dev y producción (marca DESPLEGADO o la subtarea de publicación entregada); `none`: no había nada que subir. */
+  deployed?: { at: number; none?: boolean };
   /** Las subtareas del plan: las que propone (mientras lo apruebas) o las ya agendadas, con su bloque y su subtarea de Redmine. */
   steps?: {
     n: number;

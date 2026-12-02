@@ -136,6 +136,8 @@ export type Linked = {
   /** Cierre para el que ya se avisó de que falta algo para publicar (un aviso por cierre). */
   noticedAt?: number;
   published?: { hash: string; at: number; result: string };
+  /** Cuándo cerró con DESPLEGADO (dev y producción) o SIN DESPLIEGUE (no había nada que subir). */
+  deployed?: { at: number; none?: boolean };
   /** Último mensaje del propietario ya tomado en cuenta. */
   ownerSeenAt?: number;
   /** Ya se le recordó la marca en este ciclo. */
@@ -670,6 +672,7 @@ export function createCycle(deps: CycleDeps) {
     } else {
       log(`#${issueId}: ${mark}${mark === "PLAN" ? " → espera la aprobación del propietario" : mark === "PASO" ? ` → subtarea ${linked.kickedStep ?? "?"}/${linked.steps?.length ?? "?"} entregada; espera el bloque de la siguiente` : mark === "CIERRE" ? " → espera la decisión de cierre del propietario" : mark === "NO ES NUESTRO" ? " → detenido; el propietario decide qué se comenta" : ""}`);
     }
+    if (mark === "DESPLEGADO" || mark === "SIN DESPLIEGUE") linked.deployed = { at: marked.m.createdAt, ...(mark === "SIN DESPLIEGUE" ? { none: true } : {}) };
     linked.handledAt = marked.m.createdAt;
     linked.lastMark = mark;
     linked.protocol = Math.max(linked.protocol ?? 0, 2);
