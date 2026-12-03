@@ -47,3 +47,14 @@ test("mover en el orden: antes de otra petición o al final", () => {
   assert.deepEqual(moveBefore([39137], 39198), [39137, 39198]);
   assert.deepEqual(moveBefore([39137, 39198], 39198, 1), [39137, 39198], "si la otra no está, al final");
 });
+
+test("las juntas fijas no cuentan como trabajo: la entrega no espera a una junta del 8/12 (#39199)", () => {
+  const plan = internalTimeline(
+    [{ issueId: 39199, steps: [{ n: 4, minutes: 60 }, { n: 100000, minutes: 60, fixed: { start: at(8, 13), end: at(8, 14) } }] }],
+    at(2, 10, 0),
+    week,
+  )[0]!;
+  assert.equal(hm(plan.workEnd!), hm(at(2, 11)), "el trabajo termina el mié 11:00");
+  assert.equal(hm(plan.end), hm(at(8, 14)), "la junta sigue en el plan, a su hora");
+  assert.equal(plan.workMinutes, 60);
+});

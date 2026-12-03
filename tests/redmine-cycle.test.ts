@@ -11,7 +11,7 @@ const answered = (option: string): Part => ({ kind: "tool", tool: "question", st
 /** Una conversación simulada y el vigilante sobre ella. */
 function scene(
   extra: Partial<Linked> = {},
-  cfg: Partial<{ model: string; analysisModel: string | undefined; planReviewModel: string | undefined; reviewModel: string | undefined; secondReviewModel: string | undefined; maxFixes: number; maxReviews: number; reviewTimeoutMs: number }> = {},
+  cfg: Partial<{ fallbackModel: string; model: string; analysisModel: string | undefined; planReviewModel: string | undefined; reviewModel: string | undefined; secondReviewModel: string | undefined; maxFixes: number; maxReviews: number; reviewTimeoutMs: number }> = {},
   agenda?: {
     fails?: () => boolean;
     gate?: () => { wait: boolean; until?: number };
@@ -977,4 +977,68 @@ test("elegir a mano el mismo modelo que pondría la orquestación es volver a el
   await s.run();
   assert.equal(s.linked.ownerModel, undefined);
   assert.ok(s.logs.some((l) => /vuelve a la orquestación/.test(l)));
+});
+
+test("una respuesta que lleva el propietario en el chat va directo a él, sin supervisor ni Neon", async () => {
+  const s = scene({ kind: "respuesta", clarifyAt: 1 }, { model: WORK, analysisModel: PLANNER, planReviewModel: NEON, reviewModel: PLANNER, secondReviewModel: NEON });
+  s.owner("Así respóndele a Manuel, pero más corto");
+  s.setPreview("Manuel, ya quedó. 🐼");
+  s.agent("Te dejo la respuesta.\n\nEtapa: RESPUESTA");
+  await s.run();
+  assert.ok(!s.sent.some((t) => /^Supervisión independiente/.test(t)), "sin supervisor");
+  assert.ok(s.logs.some((l) => /va directo a él, sin supervisor/.test(l)));
+});
+
+test("un motor sin cuota: con respaldo configurado, el mismo encargo sigue con Qwen y avisa una sola vez", async () => {
+  const QWEN = "opencode-go/qwen3.8-max";
+  const s = scene({}, { fallbackModel: QWEN });
+  s.owner("Revisa el webhook de la cita");
+  s.agent("Error: usage limit reached for this account.");
+  await s.run();
+  assert.equal(s.models.at(-1), QWEN);
+  assert.match(s.sent.at(-1)!, /se quedó sin cuota[\s\S]*Revisa el webhook de la cita/);
+  const n = s.sent.length;
+  await s.run();
+  assert.equal(s.sent.length, n, "no repite el aviso por el mismo fallo");
+});
+
+test("sin respaldo configurado, un mensaje de cuota no cambia el motor", async () => {
+  const s = scene();
+  s.owner("Revisa el webhook");
+  s.agent("Error: usage limit reached for this account.");
+  await s.run();
+  assert.ok(!s.models.includes("opencode-go/qwen3.8-max"));
+});
+
+test("una entrega a una hora (releaseAt) no suelta la espera antes de tiempo", async () => {
+  const s = scene({ releaseAt: 9e12, releaseSetAt: 2_000_000, hold: { mark: "CIERRE", since: 1 } });
+  s.agent("Listo, queda para su hora.\n\nEtapa: SIN RESPUESTA");
+  await s.run();
+  assert.ok(s.linked.hold, "la espera sigue mientras no llega la hora");
+});
+
+test("si el propietario escribe después de poner la hora de entrega, la espera se suelta (no sube algo que corrigió)", async () => {
+  const s = scene({ releaseAt: 9e12, releaseSetAt: 1, hold: { mark: "PROGRAMADO", since: 1 } });
+  s.owner("Espera, cámbiale el texto");
+  s.agent("Va, lo ajusto.\n\nEtapa: SIN RESPUESTA");
+  await s.run();
+  assert.equal(s.linked.hold, undefined);
+  assert.equal(s.linked.releaseAt, undefined);
+});
+
+test("un texto normal que habla de rate limit no dispara el respaldo", async () => {
+  const s = scene({}, { fallbackModel: "opencode-go/qwen3.8-max" });
+  s.owner("Agrega límite al webhook");
+  s.agent("Añadí el rate limit al webhook.\n\nEtapa: EJECUTADO");
+  await s.run();
+  assert.ok(!s.models.includes("opencode-go/qwen3.8-max"));
+});
+
+test("una respuesta de una mención sin clarifyAt sí pasa por el supervisor", async () => {
+  const s = scene({ kind: "respuesta" });
+  s.owner("Respóndele");
+  s.setPreview("Manuel, ya quedó. 🐼");
+  s.agent("Te dejo la respuesta.\n\nEtapa: RESPUESTA");
+  await s.run();
+  assert.ok(s.sent.some((t) => /^Supervisión independiente/.test(t)));
 });

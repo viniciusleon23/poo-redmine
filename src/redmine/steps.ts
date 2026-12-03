@@ -19,6 +19,8 @@ export interface PlanStep {
   minutes: number;
   /** Con quién es la junta: la clave de la persona (`daniel`, `gigdem`). */
   person?: string;
+  /** El comentario exacto que el propietario aprobó en el plan para esta subtarea (bloque «Comentarios exactos»). */
+  note?: string;
 }
 
 /** Una subtarea ya llevada a la agenda y a Redmine. */
@@ -33,6 +35,10 @@ export interface Step extends PlanStep {
   errorAt?: number;
   /** Fechas (inicio|fin) que ya tiene su subtarea en Redmine: si la agenda la recorre, se ponen al día. */
   datesSig?: string;
+  /** Cuándo se movieron por última vez sus fechas en Redmine. */
+  datesAt?: number;
+  /** Intentos fallidos de pasarla a su estado final (se deja de intentar a los 3). */
+  statusTries?: number;
   /** Ya pasó a «En curso» / a su estado final en Redmine. */
   startedNoted?: boolean;
   doneNoted?: boolean;
@@ -122,6 +128,30 @@ export function parseSteps(text: string, people: readonly KnownPerson[] = []): P
       ...(kind === "junta" ? { person: personIn(label, people) ?? personIn(title, people) } : {}),
     });
     if (out.length >= MAX_STEPS) break;
+  }
+  const notes = parseStepNotes(text);
+  for (const step of out) {
+    const note = notes.get(step.n);
+    if (note) step.note = note;
+  }
+  return out;
+}
+
+/**
+ * Los comentarios exactos de cada subtarea que trae el plan aprobado:
+ * «- **Subtarea 2 (Pruebas):** «Probé los casos…»». Es el único texto con el que una subtarea
+ * cambia de estado en Redmine (02/12/2026: nada de motivos genéricos).
+ */
+export function parseStepNotes(text: string): Map<number, string> {
+  const out = new Map<number, string>();
+  const lines = text.replace(/\r/g, "").split("\n");
+  const start = lines.findLastIndex((l) => /comentarios\s+exactos/i.test(l));
+  if (start < 0) return out;
+  for (const raw of lines.slice(start + 1)) {
+    const line = raw.trim();
+    if (/^(?:>\s*)?etapa\s*:/i.test(line) || /^\*\*[^*]+\*\*\s*$/.test(line) || /^¿/.test(line)) break;
+    const m = /subtarea\s+(\d{1,2})\b[^«"“]*[«"“](.+)[»"”]\s*\.?\s*$/i.exec(line);
+    if (m && !out.has(Number(m[1]))) out.set(Number(m[1]), m[2]!.trim());
   }
   return out;
 }
