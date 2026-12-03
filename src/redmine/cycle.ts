@@ -135,7 +135,8 @@ export type Linked = {
   closeAt?: number;
   /** Cierre para el que ya se avisó de que falta algo para publicar (un aviso por cierre). */
   noticedAt?: number;
-  published?: { hash: string; at: number; result: string };
+  /** `kind`: qué se publicó (entrega de trabajo o respuesta), fijado al publicar. */
+  published?: { hash: string; at: number; result: string; kind?: ReviewKind };
   /** Comentario que el propietario mandó publicar a una hora exacta (texto ya aprobado por él). */
   programmed?: { notes: string; at: number; setAt: number; sending?: number };
   /** El mensaje de fallo por cuota que ya se mandó al respaldo (para no repetirlo). */
@@ -415,7 +416,7 @@ export function createCycle(deps: CycleDeps) {
     linked.hold = undefined;
     try {
       const result = await deps.publish(issueId, approved, snap.task.directory, kind);
-      linked.published = { hash: approved.hash, at: deps.now(), result };
+      linked.published = { hash: approved.hash, at: deps.now(), result, kind };
       linked.releaseAt = undefined;
       linked.pending = { prompt: publishedPrompt(issueId, result) };
       log(`#${issueId}: ${mark} con «${decision === "PROGRAMAR" ? "A su hora" : "Finalizar"}» del propietario → comentario publicado por la API (${result})`);

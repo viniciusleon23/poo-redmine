@@ -125,6 +125,9 @@ export interface QueueEntry {
   movableMinutes: number;
   /** Trabajo sin empezar ligado a la petición en la agenda (la API no lo mueve ni lo quita). */
   tiedMinutes?: number;
+  /** Solo el trabajo de Poo, sin juntas fijas (orden interno): cuándo empieza y termina. */
+  workStart?: number;
+  workEnd?: number;
 }
 
 /** Elemento de la vista: una actividad de Poo o algo que ya estaba en la agenda. */
