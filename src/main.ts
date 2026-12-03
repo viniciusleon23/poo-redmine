@@ -1471,7 +1471,8 @@ function issueCards(): IssueCard[] {
     // Una subtarea propia no es una petición aparte: se ve dentro de su tarea original.
     if (linked?.stepOf !== undefined) continue;
     const work = planner?.workPlan(id);
-    const gate = linked?.hold ? planner?.gate(id) : undefined;
+    // La hora real de salida: la del propietario (entregar) o el fin del trabajo según el orden interno, no la agenda externa.
+    const gate = linked?.hold ? publishGate(id) : undefined;
     const ours = oursOnAgenda(issue.status.name);
     // Una pausa que pidió el propietario y que el agente cerró como «bloqueado» se cuenta como pausa.
     const pausedByOwner = linked?.lastMark === "BLOQUEADO" && linked.ownerSaid && linked.handledAt && linked.ownerSaid.at < linked.handledAt && ownerPaused(linked.ownerSaid.text);
@@ -1575,7 +1576,8 @@ function issueCards(): IssueCard[] {
       readme: doc ? { name: doc.name, at: doc.at, bytes: doc.bytes } : undefined,
       kickedAt: linked?.kickedPlan !== undefined && linked.kickedPlan === linked.scheduled?.planAt ? linked.kickedAt : undefined,
       mode: linked?.mode,
-      published: linked?.published ? { at: linked.published.at, result: linked.published.result } : undefined,
+      kind: linked?.kind,
+      published: linked?.published ? { at: linked.published.at, result: linked.published.result, kind: linked.published.kind } : undefined,
       deployed: deployedOf(linked),
       programmed: linked?.programmed ? { at: linked.programmed.at, notes: linked.programmed.notes } : undefined,
       programmedFailed: linked?.programmedFailed ? { at: linked.programmedFailed.at, notes: linked.programmedFailed.notes, error: linked.programmedFailed.error } : undefined,
@@ -1985,6 +1987,8 @@ function serveAgenda() {
             end: p.end,
             movableMinutes: p.minutes,
             tiedMinutes: ext?.tiedMinutes,
+            workStart: p.workStart,
+            workEnd: p.workEnd,
           };
         });
     },

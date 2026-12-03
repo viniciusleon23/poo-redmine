@@ -106,8 +106,10 @@ export interface IssueCard {
   kickedAt?: number;
   /** Modelo que atiende ahora la conversación fuera de la supervisión: análisis o trabajo. */
   mode?: "analisis" | "trabajo";
+  /** Qué cierra la conversación: una entrega de trabajo o una respuesta (comentario). */
+  kind?: "trabajo" | "respuesta";
   /** Qué quedó publicado en Redmine, en una línea. */
-  published?: { at: number; result: string };
+  published?: { at: number; result: string; kind?: "trabajo" | "respuesta" };
   /** Subió a dev y producción (marca DESPLEGADO o la subtarea de publicación entregada); `none`: no había nada que subir. */
   deployed?: { at: number; none?: boolean };
   /** Comentario programado por el propietario: sale a esa hora (en horario de Redmine). */
