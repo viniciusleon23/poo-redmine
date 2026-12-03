@@ -11,6 +11,9 @@
  *   POST /agenda/issues/:id/decision {decision, note?}   lo que decides sin ir al chat: aprobar/ajustar el plan; finalizar, programar, rechazar, esperar o retomar el cierre
  *   POST /agenda/issues/:id/comment  {notes}    tu versión del comentario de cierre: es la que se publica
  *   POST /agenda/issues/:id/programar {notas, a_las} | {cancelar: true}   «publícalo mañana a las 10»: un comentario a hora fija
+ *   POST /agenda/issues/:id/entregar {a_las} | {cancelar: true}   «entrégalo a las 11»: dev, producción y el comentario aprobado a esa hora
+ *   GET  /agenda/redmine/:id                    una petición en llano (estado, asignado, fechas, últimos comentarios con menciones)
+ *   GET  /agenda/pendientes                     asignadas con fecha hoy o vencida, trabajo de hoy y menciones nuevas
  *   GET  /agenda/issues/:id/readme              el README para el frontal que dejó Poo, para compartirlo
  *   POST /agenda/reservar {text, crear?}        «Reservar tiempo» con una frase: sin `crear` dice qué entendió y si choca; con `crear`, lo aparta
  *   POST /agenda/issues/:id/priorizar {antes}   «va antes»: adelanta esa petición a antes de la #antes y recorre lo demás
@@ -189,6 +192,12 @@ export interface AgendaHttpOptions {
   setComment?(issueId: number, notes: string): Promise<void>;
   /** «Publícalo mañana a las 10»: deja el comentario programado (o lo cancela) y dice cuándo sale. */
   program?(issueId: number, input: { notes?: string; at?: number; cancel?: boolean }): Promise<string>;
+  /** Una petición en llano: estado, asignado, fechas y sus últimos comentarios con autor y menciones. */
+  readIssue?(issueId: number): Promise<unknown>;
+  /** Pendientes de hoy: asignadas abiertas con fecha fin hoy o vencida, el trabajo de hoy y las menciones nuevas. */
+  pending?(): Promise<unknown>;
+  /** «Entrégalo a las 11»: la entrega (dev, producción y el comentario aprobado) sale a esa hora. */
+  deliverAt?(issueId: number, at: number | undefined): Promise<string>;
   /** README para el frontal de esa petición. */
   readme?(issueId: number): Promise<{ name: string; text: string } | undefined>;
   /** «Reservar tiempo» con una frase; sin `create` solo la interpreta. */
@@ -319,6 +328,16 @@ export function startAgendaHttp(options: AgendaHttpOptions) {
     }
 
     if (req.method === "GET" && path === "/agenda/menciones") return send(200, { data: { mentions: options.mentions?.(url.searchParams.get("todas") === "1") ?? [] } });
+    // Lecturas instantáneas para los motores (02/12/2026): una petición en llano y los pendientes del día.
+    const read = /^\/agenda\/redmine\/(\d{1,9})$/.exec(path);
+    if (read && req.method === "GET") {
+      if (!options.readIssue) throw new PlanError("datos", "No disponible.");
+      return send(200, { data: await options.readIssue(Number(read[1])) });
+    }
+    if (req.method === "GET" && path === "/agenda/pendientes") {
+      if (!options.pending) throw new PlanError("datos", "No disponible.");
+      return send(200, { data: await options.pending() });
+    }
     const mention = /^\/agenda\/menciones\/(\d{1,9}-\d{1,9})$/.exec(path);
     if (mention && req.method === "POST") {
       const body = JSON.parse((await readBody(req)) || "{}") as { estado?: unknown };
@@ -327,7 +346,7 @@ export function startAgendaHttp(options: AgendaHttpOptions) {
       return send(200, { data: { ok: true, done: await options.markMention(mention[1]!, what) } });
     }
 
-    const issue = /^\/agenda\/issues\/(\d{1,9})\/(plan|publish|decision|comment|priorizar|reacomodar|programar)$/.exec(path);
+    const issue = /^\/agenda\/issues\/(\d{1,9})\/(plan|publish|decision|comment|priorizar|reacomodar|programar|entregar)$/.exec(path);
     if (issue && req.method === "POST") {
       const id = Number(issue[1]);
       if (issue[2] === "priorizar") {
@@ -356,6 +375,14 @@ export function startAgendaHttp(options: AgendaHttpOptions) {
         if (!notes || notes.length > 8000 || !options.setComment) throw new PlanError("datos", "El comentario va de 1 a 8000 caracteres.");
         await options.setComment(id, notes);
         return send(200, { data: { ok: true } });
+      }
+      if (issue[2] === "entregar") {
+        const body = JSON.parse((await readBody(req)) || "{}") as { a_las?: unknown; cancelar?: unknown };
+        if (!options.deliverAt) throw new PlanError("datos", "No disponible.");
+        if (body.cancelar === true) return send(200, { data: { ok: true, done: await options.deliverAt(id, undefined) } });
+        const at = typeof body.a_las === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/.test(body.a_las) ? Date.parse(body.a_las) : NaN;
+        if (!Number.isFinite(at)) throw new PlanError("datos", "Dime la hora en `a_las`, con fecha y zona (p. ej. 2026-12-02T11:00:00-06:00).");
+        return send(200, { data: { ok: true, done: await options.deliverAt(id, at) } });
       }
       if (issue[2] === "programar") {
         const body = JSON.parse((await readBody(req)) || "{}") as { notas?: unknown; a_las?: unknown; cancelar?: unknown };

@@ -29,6 +29,10 @@ export interface Mention {
   status: MentionStatus;
   /** Cuándo se le avisó (sin dato: llegó antes de que existiera el aviso). */
   notifiedAt?: number;
+  /** Intentos de aviso por Discord que fallaron (se reintenta en cada vuelta, hasta 6). */
+  notifyTries?: number;
+  /** Cuándo toca el siguiente reintento del aviso. */
+  notifyAt?: number;
   handledAt?: number;
   /** Cómo quedó atendida, dicho para él. */
   how?: string;

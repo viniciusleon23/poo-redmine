@@ -120,3 +120,29 @@ test("el arranque de una subtarea dice cuál toca y cuáles van; solo la última
   assert.match(workRules(1, "Ana", "/t"), /\*\*Subtareas\*\*\n1\. Ejecución: <qué se hace> — N h/);
   assert.match(workRules(1, "Ana", "/t"), /Orden en la agenda/);
 });
+
+test("comentarios exactos: cada subtarea lleva el texto aprobado en el plan; la junta no lleva", () => {
+  const text = [
+    "**Subtareas**",
+    "1. Ejecución: perfil express en dealer-config — 2 h",
+    "2. Pruebas: casos de la cita — 1 h",
+    "3. Junta con Daniel: revisión — 30 min",
+    "",
+    "**Comentarios exactos**",
+    "- **Subtarea 1 (Ejecución):** «Ya quedó el perfil express en dealer-config.»",
+    "- **Subtarea 2 (Pruebas):** «Probé los tres casos de la cita, todo en verde.»",
+    "",
+    "Etapa: PLAN",
+  ].join("\n");
+  const steps = parseSteps(text, PEOPLE)!;
+  assert.equal(steps.length, 3);
+  assert.equal(steps[0]!.note, "Ya quedó el perfil express en dealer-config.");
+  assert.equal(steps[1]!.note, "Probé los tres casos de la cita, todo en verde.");
+  assert.equal(steps[2]!.kind, "junta");
+  assert.equal(steps[2]!.note, undefined);
+});
+
+test("sin bloque de comentarios exactos, ninguna subtarea trae texto (no se inventa uno genérico)", () => {
+  const steps = parseSteps("**Subtareas**\n1. Ejecución: algo — 1 h\n\nEtapa: PLAN")!;
+  assert.equal(steps[0]!.note, undefined);
+});

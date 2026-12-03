@@ -287,7 +287,7 @@ export function executionSteps(issueId: number | string, author: string, comment
   return [
     "a. **Implementación**: rama nueva desde `main`, el cambio más simple que cumple el plan, y **las pruebas de punta a punta del workflow** (las mismas que garantizan que se cumple lo pedido; no solo unitarias) con su salida real. Verifica en dev en solo lectura y actualiza el Brain.",
     `b. ${README_RULE}`,
-    `c. **Vista previa del comentario.** Guarda el comentario de cierre en un archivo y ejecuta desde tu carpeta de trabajo \`python3 ${commentTool} ${issueId} --notas-archivo <archivo> [--adjunto <ruta>]... --vista-previa\`. Eso no publica nada: deja la captura en \`capturas/\` y avisa al vigilante. Muéstrame el texto exacto.`,
+    `c. **Vista previa del comentario.** Guarda el comentario de cierre en un archivo y ejecuta desde tu carpeta de trabajo \`python3 ${commentTool} ${issueId} --notas-archivo <archivo> [--adjunto <ruta>]... --vista-previa\`. Eso no publica nada: deja la captura en \`capturas/\` y avisa al vigilante. **Evidencia:** si el cambio se puede ver (un campo nuevo, una pantalla, la respuesta de un endpoint, un registro), adjunta con \`--adjunto\` una o dos capturas que lo prueben, sin datos personales ni llaves; en tu mensaje di qué capturas van y qué muestra cada una. Muéstrame el texto exacto.`,
     commentStyle(author),
     "d. Cierra con un mensaje corto —**Hecho** (qué quedó y cómo se probó, con la salida de las pruebas), **Falta** (de nuestro lado / de su lado) y **README frontal** (ruta y contenido, o «no aplica»)— y la línea `Etapa: EJECUTADO`. No me preguntes nada ahí: entra el supervisor y después te pido el cierre.",
   ].join("\n");

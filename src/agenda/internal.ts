@@ -25,6 +25,11 @@ export interface InternalPlan {
   issueId: number;
   start: number;
   end: number;
+  /** Solo el trabajo (sin las juntas fijas): cuándo empieza y termina lo que hace Poo. */
+  workStart?: number;
+  workEnd?: number;
+  /** Minutos de trabajo (sin juntas). */
+  workMinutes?: number;
   minutes: number;
   /** Cuándo va cada subtarea; la clave es su número (o -1 si es una sola pieza). */
   steps: Map<number, Interval>;
@@ -64,16 +69,26 @@ export function internalTimeline(jobs: readonly InternalJob[], from: number, wee
   const out: InternalPlan[] = [];
   for (const job of jobs) {
     const steps = new Map<number, Interval>();
+    const work: Interval[] = [];
     let minutes = 0;
     for (const s of job.steps) {
       const span = s.fixed ?? take(s.minutes);
       if (!span) continue;
       steps.set(s.n ?? -1, span);
+      if (!s.fixed) work.push(span);
       minutes += s.fixed ? Math.round((s.fixed.end - s.fixed.start) / MINUTE) : s.minutes;
     }
     if (!steps.size) continue;
     const spans = [...steps.values()];
-    out.push({ issueId: job.issueId, start: Math.min(...spans.map((x) => x.start)), end: Math.max(...spans.map((x) => x.end)), minutes, steps });
+    out.push({
+      issueId: job.issueId,
+      start: Math.min(...spans.map((x) => x.start)),
+      end: Math.max(...spans.map((x) => x.end)),
+      ...(work.length ? { workStart: Math.min(...work.map((x) => x.start)), workEnd: Math.max(...work.map((x) => x.end)) } : {}),
+      workMinutes: job.steps.filter((x) => !x.fixed && steps.has(x.n ?? -1)).reduce((n, x) => n + x.minutes, 0),
+      minutes,
+      steps,
+    });
   }
   return out;
 }

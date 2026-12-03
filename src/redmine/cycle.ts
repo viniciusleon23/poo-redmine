@@ -138,6 +138,20 @@ export type Linked = {
   published?: { hash: string; at: number; result: string };
   /** Comentario que el propietario mandó publicar a una hora exacta (texto ya aprobado por él). */
   programmed?: { notes: string; at: number; setAt: number; sending?: number };
+  /** El mensaje de fallo por cuota que ya se mandó al respaldo (para no repetirlo). */
+  fallbackFor?: number;
+  /** Cuándo llegó el comentario de Redmine que abrió la respuesta en curso. */
+  clarifyAt?: number;
+  /** Cuándo movió algo el propietario (priorizar, aprobar, entregar): las fechas en Redmine pueden ir hacia atrás. */
+  ownerMovedAt?: number;
+  /** Cuándo se movieron por última vez las fechas de la petición en Redmine. */
+  datesAt?: number;
+  /** «Entrégalo a las 11»: hora exacta que eligió el propietario para la entrega (manda sobre el fin del bloque). */
+  releaseAt?: number;
+  /** Cuándo puso el propietario esa hora (un mensaje suyo posterior la invalida). */
+  releaseSetAt?: number;
+  /** Hasta cuándo la conversación sigue con el modelo de respaldo (un motor se quedó sin cuota). */
+  fallbackUntil?: number;
   /** El modelo que el propietario eligió para esta conversación (manda sobre el de la orquestación). */
   ownerModel?: string;
   /** El último modelo que puso el vigilante: si la conversación trae otro, lo cambió el propietario. */
@@ -210,6 +224,8 @@ export interface CycleDeps {
   publishGate?(issueId: string): { wait: boolean; until?: number };
   /** ¿Se puede escribir en Redmine ahora (lunes a viernes 9:00–18:00)? Si no, cuándo. */
   redmineOpen?(): { open: boolean; next?: number };
+  /** Aviso al propietario (Discord). */
+  notify?(text: string): void;
   /** ¿Ya empezó el bloque de trabajo de la petición? */
   workStarted?(issueId: string): boolean;
   /** El mensaje de arranque para el agente (el plan aprobado y cómo ejecutarlo). */
@@ -231,6 +247,8 @@ export interface CycleDeps {
     analysisModel?: string;
     /** Valida el plan antes de que llegue al propietario; sin él, el plan va directo. */
     planReviewModel?: string;
+    /** Respaldo si un motor se queda sin cuota o sin tokens (p. ej. Qwen). Sin él, no se cambia nada. */
+    fallbackModel?: string;
     reviewModel?: string;
     /** Segundo validador de la entrega: entra después del supervisor si este dio CUMPLE. */
     secondReviewModel?: string;
@@ -238,6 +256,15 @@ export interface CycleDeps {
     maxReviews: number;
     reviewTimeoutMs: number;
   };
+}
+
+/** Lo que dicen los motores cuando se quedan sin cuota, sin créditos o sin tokens. */
+const QUOTA = /\b(rate.?limit(ed)?|usage limit|quota|insufficient (credits|balance|quota)|out of (credits|tokens)|credit balance|limit (reached|exceeded)|too many requests|context (length|window) exceeded|sin (cuota|cr[eé]ditos|tokens))\b/i;
+/** Un mensaje que es el error del motor, no texto normal: corto, sin marca de etapa, con forma de error. */
+export function quotaError(text: string): boolean {
+  const t = text.trim();
+  if (t.length > 300 || parseStage(t) !== undefined) return false;
+  return QUOTA.test(t) && /^(\W{0,3})(error|api error|failed|request failed|⚠️|❌|\d{3}\b)|\b(429|402)\b|reached|exceeded|insufficient|out of|sin (cuota|cr[eé]ditos|tokens)/i.test(t);
 }
 
 export const hashOf = (notes: string) => createHash("sha256").update(normalizeNotes(notes)).digest("hex");
@@ -322,7 +349,8 @@ export function createCycle(deps: CycleDeps) {
   /** El modelo que pondría la orquestación (sin la elección del propietario). */
   const orchestrated = (linked: Linked) => (linked.mode === "analisis" && cfg.analysisModel ? cfg.analysisModel : cfg.model);
   // Si el propietario cambió de motor en la conversación (01/12/2026: «si yo me paso a SWE2 es por algo»), ese es la base.
-  const home = (linked: Linked) => linked.ownerModel ?? orchestrated(linked);
+  const home = (linked: Linked) =>
+    cfg.fallbackModel && linked.fallbackUntil && linked.fallbackUntil > deps.now() ? cfg.fallbackModel : (linked.ownerModel ?? orchestrated(linked));
 
   const setModel = async (linked: Linked, taskId: string, model: string) => {
     try {
@@ -388,6 +416,7 @@ export function createCycle(deps: CycleDeps) {
     try {
       const result = await deps.publish(issueId, approved, snap.task.directory, kind);
       linked.published = { hash: approved.hash, at: deps.now(), result };
+      linked.releaseAt = undefined;
       linked.pending = { prompt: publishedPrompt(issueId, result) };
       log(`#${issueId}: ${mark} con «${decision === "PROGRAMAR" ? "A su hora" : "Finalizar"}» del propietario → comentario publicado por la API (${result})`);
     } catch (err) {
@@ -468,6 +497,10 @@ export function createCycle(deps: CycleDeps) {
     await deps.send(linked.taskId, linked.pending.prompt);
     if (linked.pending.close) {
       linked.closeAt = deps.now();
+      // Un cierre nuevo no hereda la hora de entrega ni la espera de uno anterior.
+      linked.releaseAt = undefined;
+      linked.releaseSetAt = undefined;
+      linked.hold = undefined;
       linked.noticedAt = undefined;
       linked.releasedAt = undefined;
       // Una decisión de un cierre anterior no vale para este.
@@ -518,11 +551,29 @@ export function createCycle(deps: CycleDeps) {
         // Elegir a mano el mismo que pondría la orquestación es volver a ella.
         linked.ownerModel = snap.task.model === orchestrated(linked) ? undefined : snap.task.model;
         linked.modelSet = snap.task.model;
+        // Su elección manda sobre el respaldo por cuota.
+        linked.fallbackUntil = undefined;
         log(`#${issueId}: el propietario cambió a ${snap.task.model}; ${linked.ownerModel ? "desde aquí es el modelo de la conversación" : "vuelve a la orquestación"}`);
         save();
       }
     }
     const assistants = snap.messages.filter((m) => m.role === "assistant");
+    // Un motor que se quedó sin cuota o sin tokens: el mismo encargo sigue con el modelo de respaldo, una vez por fallo.
+    const lastMsg = snap.messages.at(-1);
+    if (cfg.fallbackModel && lastMsg?.role === "assistant" && lastMsg.completedAt !== undefined && quotaError(textOf(lastMsg)) && !linked.review && !linked.planReview && snap.task.model !== cfg.fallbackModel && linked.fallbackFor !== lastMsg.createdAt) {
+      const ask = [...snap.messages].reverse().find((m) => m.role === "user");
+      if (ask) {
+        linked.fallbackFor = lastMsg.createdAt;
+        // Se queda con el respaldo un rato: si no, el siguiente envío lo regresaría al motor sin cuota.
+        linked.fallbackUntil = deps.now() + 3 * 3_600_000;
+        await setModel(linked, taskId, cfg.fallbackModel);
+        await deps.send(taskId, `Aviso del vigilante: el motor anterior se quedó sin cuota o sin tokens («${textOf(lastMsg).slice(0, 160)}»). Sigue tú con este mismo encargo, con el contexto de la conversación:\n\n${textOf(ask).slice(0, 6000)}`);
+        log(`#${issueId}: ${snap.task.model} sin cuota → sigue con ${cfg.fallbackModel}`);
+        deps.notify?.(`🔁 #${issueId}: ${snap.task.model} se quedó sin cuota; sigue con ${cfg.fallbackModel}.`);
+        save();
+        return;
+      }
+    }
 
     // 1. Supervisión en curso: esperar a que termine y decidir qué sigue.
     if (linked.review) {
@@ -619,12 +670,30 @@ export function createCycle(deps: CycleDeps) {
       linked.plan = planned.plan;
       linked.planAt = planned.at;
       linked.planSteps = parseSteps(planned.text, deps.people);
+      // Las subtareas ya agendadas de este mismo plan reciben su comentario aprobado (si el plan lo trae).
+      if (linked.steps?.length && linked.stepsPlan === planned.at)
+        for (const s of linked.steps) {
+          const p = linked.planSteps?.find((x) => x.n === s.n && x.title === s.title);
+          if (p?.note) s.note = p.note;
+        }
     }
     await scheduleIfApproved(issueId, linked, snap);
 
     // 3b. Llegó la hora de un cierre programado.
     if (linked.hold && holdReady) {
       const held = linked.hold.mark;
+      const still = closeDecision(linked, snap);
+      const ownerSince = linked.releaseAt !== undefined && (linked.ownerSeenAt ?? 0) > (linked.releaseSetAt ?? 0);
+      if (held === "PROGRAMADO" && ((still !== "PROGRAMAR" && still !== "FINALIZAR") || ownerSince)) {
+        // El propietario cambió de opinión después de programarlo: no se sube nada.
+        linked.hold = undefined;
+        linked.releaseAt = undefined;
+        linked.releaseSetAt = undefined;
+        log(`#${issueId}: la entrega programada ya no vale (${ownerSince ? "el propietario escribió después de ponerle hora" : `decisión: ${still ?? "ninguna"}`}); no se publica`);
+        deps.notify?.(`⏸️ #${issueId}: la entrega programada no salió porque ${ownerSince ? "escribiste en la conversación después de ponerle hora" : "cambió tu decisión"}. Vuelve a decidir cuándo sale.`);
+        save();
+        return;
+      }
       if (held === "PROGRAMADO") {
         linked.hold = undefined;
         linked.releasedAt = deps.now();
@@ -664,7 +733,13 @@ export function createCycle(deps: CycleDeps) {
     }
     const mark = marked.mark!;
     // Una marca nueva deja atrás el cierre que esperaba (p. ej. el propietario lo rechazó después).
-    if (!PUBLISHES.has(mark) && mark !== "PROGRAMADO") linked.hold = undefined;
+    const releaseValid =
+      linked.releaseAt !== undefined && linked.releaseAt > deps.now() && !NEEDS_REVIEW.has(mark) && (linked.ownerSeenAt ?? 0) <= (linked.releaseSetAt ?? 0);
+    if (!PUBLISHES.has(mark) && mark !== "PROGRAMADO" && !releaseValid) {
+      linked.hold = undefined;
+      linked.releaseAt = undefined;
+      linked.releaseSetAt = undefined;
+    }
     if (mark !== "EN ESPERA") linked.pausedFrom = undefined;
     // Si el agente ya ejecutó, el plan estaba aprobado aunque no se haya visto la aprobación.
     if (mark === "EJECUTADO") await scheduleIfApproved(issueId, linked, snap, true);
@@ -676,7 +751,16 @@ export function createCycle(deps: CycleDeps) {
       const kind: ReviewKind = mark === "RESPUESTA" ? "respuesta" : "trabajo";
       const preview = deps.readPreview(issueId, Date.parse(linked.linkedAt));
       const timing = deps.closeTiming?.(issueId);
-      if (!cfg.reviewModel) {
+      // Una respuesta que el propietario está llevando en el chat (escribió después del comentario que la abrió) la
+      // revisa él mismo: no pasa por supervisor ni Neon (02/12/2026: «sale un validador de mensajes tras otro»).
+      // Y solo con una vista previa nueva (posterior al comentario que la abrió y a la última publicación).
+      const ownerDriven =
+        kind === "respuesta" &&
+        linked.clarifyAt !== undefined &&
+        (linked.ownerSeenAt ?? 0) > linked.clarifyAt &&
+        Boolean(preview && preview.at > linked.clarifyAt && preview.at > (linked.published?.at ?? 0));
+      if (!cfg.reviewModel || ownerDriven) {
+        if (ownerDriven) log(`#${issueId}: RESPUESTA que lleva el propietario → va directo a él, sin supervisor`);
         linked.kind = kind;
         linked.approved = preview;
         linked.pending = { prompt: closePrompt(issueId, kind, timing), close: true };
@@ -777,6 +861,8 @@ export function createCycle(deps: CycleDeps) {
       case "programar":
       case "rechazar":
       case "esperar": {
+        // Una hora de entrega vale para el cierre que se decidió con ella; si se rechaza o espera, se quita.
+        if (input.decision !== "programar") linked.releaseAt = undefined;
         if (!linked.closeAt || linked.review || (linked.published && linked.published.at >= linked.closeAt)) throw new DecisionError("Esta petición no tiene un cierre esperando tu decisión.");
         const kind: ReviewKind = linked.kind ?? "trabajo";
         const gate = kind === "trabajo" ? deps.publishGate?.(issueId) : undefined;

@@ -121,6 +121,8 @@ const reviewModel = process.env.REDMINE_REVIEW_MODEL || undefined;
 // Segundo validador de la entrega (después del supervisor) y validador del plan (antes del propietario).
 const secondReviewModel = process.env.REDMINE_REVIEW_MODEL_2 || undefined;
 const planReviewModel = process.env.REDMINE_PLAN_REVIEW_MODEL || undefined;
+// Respaldo si un motor se queda sin cuota o sin tokens (p. ej. `opencode-go/qwen3.8-max`). Vacío: apagado.
+const fallbackModel = process.env.REDMINE_FALLBACK_MODEL || undefined;
 // Rondas de corrección tras el supervisor y pasadas del supervisor por ciclo (un ciclo empieza
 // con cada mensaje del propietario o comentario nuevo de Redmine).
 const maxFixes = Number(process.env.REDMINE_MAX_FIXES ?? 1);
@@ -185,11 +187,10 @@ const stepDoneStatus = process.env.REDMINE_STEP_DONE_STATUS ?? HANDOFF_STATUS;
  * tiempo y sus fechas, y su avance se ve en la agenda. Con `REDMINE_SUBTASK_ESTADOS=1` sí
  * avanzan («En curso» con su bloque y su estado final al entregarse), con una línea de motivo.
  */
+/** Cambios de estado de las subtareas (solo con el comentario exacto del plan). Apagado por defecto. */
 const stepStatuses = (process.env.REDMINE_SUBTASK_ESTADOS ?? "0") === "1";
-const STEP_START_NOTE = "Empieza su bloque en la agenda.";
 /** Cuánto se espera para reintentar un movimiento de subtarea que Redmine rechazó o no contestó. */
 const STEP_RETRY_MS = 15 * 60_000;
-const STEP_DONE_NOTE = "Entregada; terminó su bloque en la agenda.";
 /** Motivo del paso a «En curso» en una petición que abrió la propia cuenta (sin saludo: no se le escribe a uno mismo). */
 const SELF_START_NOTE = "Plan aprobado; en curso según la agenda.";
 /** `peticion`: el trabajo sin subtareas se aparta ligado a la petición (no se puede recorrer). Por defecto, bloques libres con su enlace. */
@@ -577,16 +578,21 @@ const internalPlan = (issueId: number | string) => internalPlans().get(Number(is
 /** ¿Ya le toca empezar según el orden interno? Sin plan interno, lo que diga la agenda. */
 function workStarted(issueId: string): boolean {
   const p = internalPlan(issueId);
-  return p ? p.start <= Date.now() : Boolean(planner?.workStarted(issueId));
+  // Lo que cuenta es el trabajo de Poo, no una junta fija con alguien.
+  if (p?.workStart !== undefined) return p.workStart <= Date.now();
+  return Boolean(planner?.workStarted(issueId));
 }
 
 /** «A su hora»: el cierre espera al final del trabajo según el orden interno. */
 function publishGate(issueId: string): { wait: boolean; until?: number } {
+  const linked = state.issues[issueId];
+  // La hora que dio el propietario manda sobre todo lo demás.
+  if (linked?.releaseAt) return linked.releaseAt > Date.now() ? { wait: true, until: linked.releaseAt } : { wait: false };
   if (!planner) return { wait: false };
   if (planner.state.released[issueId]) return { wait: false };
-  const linked = state.issues[issueId];
   const p = internalPlan(issueId);
-  if (p) return p.end > Date.now() ? { wait: true, until: p.end } : { wait: false };
+  // Solo el trabajo: una junta fija (p. ej. con Daniel el 8/12) no retiene la entrega (#39199, 02/12/2026).
+  if (p?.workEnd !== undefined) return p.workEnd > Date.now() ? { wait: true, until: p.workEnd } : { wait: false };
   // En el orden interno y sin nada por delante: ya terminó su tiempo.
   if (linked?.scheduled) return { wait: false };
   return planner.gate(issueId);
@@ -756,6 +762,9 @@ async function schedule(issueId: string, linked: Linked): Promise<string> {
   }
   // Orden interno: entra antes de la que dijo el plan o el propietario; si no, al final (o donde ya estaba).
   const current = internalOrder();
+  // Si entra antes de otras, esas se recorren: cuentan como movidas por el propietario. Al final, nada se mueve.
+  if (before !== undefined && current.indexOf(before) >= 0) for (const id of current.slice(current.indexOf(before))) if (state.issues[String(id)]) state.issues[String(id)]!.ownerMovedAt = Date.now();
+  linked.ownerMovedAt = Date.now();
   state.internalOrder = before !== undefined ? moveBefore(current, issue.id, before) : current.includes(issue.id) ? current : [...current, issue.id];
   if (placed.moved.length) {
     const ids = [...new Set(placed.moved.map((m) => m.activity.issueId))];
@@ -793,6 +802,8 @@ async function stepSubtasks(issueId: string, linked: Linked) {
   let parent: Issue | undefined;
   let changed = refreshSteps(issueId, linked);
   for (const step of linked.steps) {
+    // Una junta no es una tarea: nunca se crea su subtarea en Redmine (02/12/2026).
+    if (step.kind === "junta") continue;
     if (step.start === undefined || step.end === undefined) continue;
     const startDay = dateKey(step.start, week.timeZone);
     const dueDay = dateKey(step.end - 1, week.timeZone);
@@ -816,6 +827,7 @@ async function stepSubtasks(issueId: string, linked: Linked) {
         step.subtaskId = sub.id;
         step.error = undefined;
         step.datesSig = dates;
+        step.datesAt = now;
         // Queda registrada antes del siguiente sondeo: es un paso de #padre, no una asignación nueva.
         state.issues[sub.id] = { stepOf: Number(issueId), lastJournalId: 0, linkedAt: new Date().toISOString() };
         changed = true;
@@ -824,25 +836,38 @@ async function stepSubtasks(issueId: string, linked: Linked) {
       }
       if (!step.subtaskId) continue;
       // Se recorrió o se movió su bloque: sus fechas en Redmine lo siguen (mientras no esté entregada).
-      if (step.datesSig !== undefined && step.datesSig !== dates && !step.doneNoted) {
-        await redmine.update(step.subtaskId, { start_date: startDay, due_date: dueDay });
+      // Solas, las fechas solo se recorren hacia adelante (si se atrasa); hacia atrás, solo tras un movimiento
+      // del propietario. Así no bailan cada vez que una subtarea se entrega antes («actualice y actualice», 02/12).
+      // Adelante solo si su fecha en Redmine ya venció sin entregarse; atrás o reacomodo, solo tras un movimiento del propietario.
+      const prevDue = step.datesSig?.split("|")[1] ?? "";
+      const overdue = prevDue !== "" && prevDue < today && step.doneAt === undefined && dueDay > prevDue;
+      const ownerMoved = (linked.ownerMovedAt ?? 0) > (step.datesAt ?? 0);
+      if (step.datesSig !== undefined && step.datesSig !== dates && !step.doneNoted && (overdue || ownerMoved)) {
+        // La fecha de inicio de un paso que ya arrancó no se mueve.
+        const started = step.n <= (linked.kickedStep ?? 0);
+        await redmine.update(step.subtaskId, started ? { due_date: dueDay } : { start_date: startDay, due_date: dueDay });
         step.datesSig = dates;
+        step.datesAt = now;
         changed = true;
         log(`#${issueId}: subtarea #${step.subtaskId} recorrida en Redmine → ${startDay}`);
-      }
-      // Los estados de una subtarea propia solo se mueven si el propietario lo pidió (llevan una línea de motivo).
-      // Tras un fallo se espera un rato antes de reintentar: no se da por hecho lo que Redmine no guardó.
-      if (!stepStatuses || (step.errorAt !== undefined && now - step.errorAt < STEP_RETRY_MS)) continue;
-      const entregada = step.doneAt !== undefined && step.end <= now;
-      // Si ya terminó y está entregada, pasa directo a su estado final: un solo movimiento, una sola línea.
-      if (!step.startedNoted && step.start <= now && !entregada) {
-        await moveStep(step, START_STATUS, STEP_START_NOTE, { estimated_hours: step.minutes / 60, start_date: startDay, due_date: dueDay });
-        step.startedNoted = true;
+      } else if (ownerMoved) {
+        // El movimiento del propietario ya se atendió para esta subtarea (sus fechas no cambiaron): no se arrastra.
+        step.datesAt = now;
         changed = true;
-        log(`#${issueId}: subtarea #${step.subtaskId} (${step.n}/${linked.steps.length}) → «${START_STATUS}»`);
       }
+      // El estado de una subtarea solo se mueve con el comentario exacto que el propietario aprobó en el plan
+      // para ella, al terminar su bloque (02/12/2026: nunca motivos genéricos). Sin ese texto, no se toca.
+      // Tras un fallo se espera un rato antes de reintentar: no se da por hecho lo que Redmine no guardó.
+      if (!stepStatuses || !step.note || (step.statusTries ?? 0) >= 3 || (step.errorAt !== undefined && now - step.errorAt < STEP_RETRY_MS)) continue;
+      const entregada = step.doneAt !== undefined && step.end <= now;
       if (!step.doneNoted && entregada) {
-        await moveStep(step, stepDoneStatus, STEP_DONE_NOTE, { estimated_hours: step.minutes / 60, start_date: startDay, due_date: dueDay });
+        try {
+          await moveStep(step, stepDoneStatus, step.note, { estimated_hours: step.minutes / 60, start_date: startDay, due_date: dueDay });
+        } catch (err) {
+          step.statusTries = (step.statusTries ?? 0) + 1;
+          if (step.statusTries >= 3) void notifier.send(`⚠️ #${issueId}: la subtarea #${step.subtaskId} no pudo pasar a «${stepDoneStatus}» tras 3 intentos (${errorText(err)}). Ya no lo reintento; muévela tú o dime.`);
+          throw err;
+        }
         step.startedNoted = true;
         step.doneNoted = true;
         changed = true;
@@ -883,12 +908,24 @@ async function moveStep(step: Step, status: string, notes: string, fields: Recor
 async function syncDates(issueId: string, linked: Linked) {
   if (!planner || !linked.scheduled || linked.startedPlan !== linked.scheduled.planAt || linked.published?.at && linked.published.at > linked.scheduled.at) return;
   // La fecha fin sigue al orden interno (lo que Poo de verdad va a entregar); sin él, a la agenda.
-  const work = internalPlan(issueId) ?? planner.workPlan(issueId);
+  const internal = internalPlan(issueId);
+  // El tiempo estimado es el total fijo del plan (no lo que falta, que baja cada minuto y movía Redmine en cada vuelta).
+  const planned = linked.steps?.length ? stepsMinutes(linked.steps.filter((x) => x.kind !== "junta")) : undefined;
+  // Solo queda una junta en el orden interno: la fecha fin no se vuelve la de la junta.
+  if (internal && internal.workEnd === undefined) return;
+  const work = internal ? { end: internal.workEnd!, minutes: planned ?? internal.workMinutes ?? internal.minutes } : planner.workPlan(issueId);
   if (!work) return;
+  const ownerMoved = (linked.ownerMovedAt ?? 0) > (linked.datesAt ?? 0);
   const due = dateKey(work.end - 1, week.timeZone);
   const hours = Math.round((work.minutes / 60) * 100) / 100;
   const sig = `${due}|${hours}`;
-  if (linked.datesSig === sig) return;
+  if (linked.datesSig === sig) {
+    if (ownerMoved) {
+      linked.datesAt = Date.now();
+      save();
+    }
+    return;
+  }
   const ours = linked.datesSig !== undefined;
   const issue = await redmine.detail(Number(issueId));
   linked.datesSig = sig;
@@ -897,9 +934,15 @@ async function syncDates(issueId: string, linked: Linked) {
   if (issue.assigned_to && state.userId !== undefined && issue.assigned_to.id !== state.userId) return;
   const fields: Record<string, unknown> = {};
   if (issue.estimated_hours !== hours) fields.estimated_hours = hours;
-  if (!issue.due_date || issue.due_date < due || (ours && issue.due_date !== due)) fields.due_date = due;
-  if (!Object.keys(fields).length) return;
+  const today = dateKey(Date.now(), week.timeZone);
+  // Sin fecha, se pone; adelante solo si ya venció; cualquier cambio tras un movimiento del propietario.
+  if (!issue.due_date || (issue.due_date < today && issue.due_date < due) || (ours && issue.due_date !== due && ownerMoved)) fields.due_date = due;
+  if (!Object.keys(fields).length) {
+    if (ownerMoved) linked.datesAt = Date.now();
+    return;
+  }
   await redmine.update(issue.id, fields);
+  linked.datesAt = Date.now();
   log(`#${issueId}: la agenda cambió → Redmine al día (${Object.entries(fields).map(([k, v]) => `${k}=${v}`).join(", ")})`);
 }
 
@@ -973,6 +1016,7 @@ const { cycle, resetCycle, decide, kickReady } = createCycle({
     const now = Date.now();
     return { open: redmineOpen(now), next: nextWorkStart(now, office) };
   },
+  notify: (text) => void notifier.send(text),
   workStarted: planner ? (issueId) => workStarted(issueId) : undefined,
   kickoff: planner ? kickoff : undefined,
   closeTiming: planner ? closeTiming : undefined,
@@ -982,7 +1026,7 @@ const { cycle, resetCycle, decide, kickReady } = createCycle({
   save,
   log,
   now: Date.now,
-  cfg: { model, analysisModel, planReviewModel, reviewModel, secondReviewModel, maxFixes, maxReviews, reviewTimeoutMs },
+  cfg: { model, analysisModel, planReviewModel, fallbackModel, reviewModel, secondReviewModel, maxFixes, maxReviews, reviewTimeoutMs },
 });
 
 /**
@@ -1007,6 +1051,14 @@ async function attendLinked(listed: Issue, linked: Linked, full?: Issue) {
     if (!linked.closedNoted) {
       linked.closedNoted = true;
       linked.hold = undefined;
+      // Un comentario programado que ya no saldrá: se guarda y se avisa (#39194, 02/12/2026, se perdió en silencio).
+      // Si se estaba publicando justo ahora, lo resuelve `publishProgrammed` (no se marca como perdido algo que salió).
+      if (linked.programmed && !linked.programmed.sending) {
+        const p = linked.programmed;
+        linked.programmed = undefined;
+        linked.programmedFailed = { notes: p.notes, at: p.at, error: `la petición se cerró («${listed.status.name}») antes de su hora` };
+        void notifier.send(`⚠️ #${id} se cerró («${listed.status.name}»): el comentario programado para ${clock(p.at)} ya no sale. El texto queda guardado.`);
+      }
       save();
       await planner?.finish(id).catch(() => {});
       log(`#${id}: cerrada («${listed.status.name}»); el vigilante se retira`);
@@ -1053,6 +1105,7 @@ async function attendLinked(listed: Issue, linked: Linked, full?: Issue) {
       }
       resetCycle(linked);
       linked.kind = "respuesta";
+      linked.clarifyAt = Date.now();
       linked.clarify = fresh.map((j) => `- ${j.user.name}: ${j.notes}`).join("\n").slice(0, 6000);
       linked.protocol = 2;
       log(`#${id}: ${fresh.length} comentario(s) nuevo(s) → ${busy || linked.review || linked.pending ? "en espera de turno" : "respuesta"} en la conversación ${linked.taskId}`);
@@ -1279,7 +1332,27 @@ let lastMentions = 0;
  * busca comentarios de otras personas que nombren al propietario. Avisa por Discord y los deja
  * en la bandeja. No contesta nada. La primera lectura registra los últimos días sin avisar.
  */
+const MENTION_RETRY_MIN = [1, 5, 15, 30, 60];
+
 async function mentionTick() {
+  // Un aviso de mención que Discord no recibió se reintenta en cada vuelta (02/12/2026: uno se perdió en #39193).
+  if (mentionsOn && notifier.ready) {
+    let retried = false;
+    for (const m of mentionState.items) {
+      if (m.notifiedAt || m.status !== "nueva" || !m.notifyTries || m.notifyTries >= 6 || m.at < (mentionState.startedAt ?? Infinity) || Date.now() - m.at > 86_400_000) continue;
+      // Espaciado: 1, 5, 15, 30 y 60 minutos tras el intento anterior (una caída de Discord no gasta los intentos de golpe).
+      if (Date.now() < (m.notifyAt ?? 0)) continue;
+      if (await notifier.send(mentionNotice(m, clock))) {
+        m.notifiedAt = Date.now();
+        log(`mención en #${m.issueId} de ${m.author} → avisada por Discord (reintento)`);
+      } else {
+        m.notifyTries += 1;
+        m.notifyAt = Date.now() + (MENTION_RETRY_MIN[m.notifyTries - 1] ?? 60) * 60_000;
+      }
+      retried = true;
+    }
+    if (retried) saveMentions();
+  }
   if (!mentionsOn || state.userId === undefined || !state.login || Date.now() - lastMentions < mentionEveryMs) return;
   lastMentions = Date.now();
   const first = mentionState.since === undefined;
@@ -1303,6 +1376,10 @@ async function mentionTick() {
     const linked = state.issues[String(m.issueId)];
     if (linked?.taskId && m.mine) m.taskId = linked.taskId;
     if (await notifier.send(mentionNotice(m, clock))) m.notifiedAt = Date.now();
+    else {
+      m.notifyTries = 1;
+      m.notifyAt = Date.now() + MENTION_RETRY_MIN[0]! * 60_000;
+    }
     log(`mención en #${m.issueId} de ${m.author}${m.mine ? "" : ` (asignada a ${m.assignee ?? "nadie"})`}${m.notifiedAt ? " → avisada por Discord" : " → sin aviso (Discord no respondió)"}`);
   }
   if (first) log(`menciones: primera lectura, ${fresh.length} de los últimos ${mentionBackDays} día(s) registradas sin avisar; desde ahora se avisa cada una`);
@@ -1367,6 +1444,7 @@ async function markMention(id: string, what: "vista" | "atendida" | "atender"): 
   resetCycle(linked);
   linked.kind = "respuesta";
   linked.mode = "analisis";
+  linked.clarifyAt = Date.now();
   linked.clarify = notes.map((j) => `- ${j.user.name}: ${j.notes}`).join("\n").slice(0, 6000);
   if (!m.mine) linked.mention = true;
   linked.seenActivity = undefined;
@@ -1589,6 +1667,116 @@ async function programComment(issueId: number, input: { notes?: string; at?: num
   return done;
 }
 
+// ---------- lecturas instantáneas ----------
+// «Los comentarios… los consultas de la API… las asignaciones también; el watcher es complemento» (02/12/2026).
+
+const notesText = (notes: string) => notes.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+
+/** Una petición en llano, directo de Redmine: lo que el propietario pregunta («¿quién respondió?», «¿en qué estado va?»). */
+async function readIssue(issueId: number) {
+  const i = await redmine.detail(issueId);
+  const linked = state.issues[String(issueId)];
+  const journals = (i.journals ?? [])
+    .filter((j) => j.notes?.trim() && !j.private_notes)
+    .slice(-6)
+    .map((j) => {
+      const text = notesText(j.notes!);
+      return { at: j.created_on, author: j.user.name, mentions: [...new Set([...text.matchAll(/@([\p{L}\p{N}._-]+)/gu)].map((m) => m[1]))], text: text.slice(0, 700) };
+    });
+  return {
+    id: i.id,
+    subject: i.subject,
+    tracker: i.tracker.name,
+    status: i.status.name,
+    priority: i.priority.name,
+    author: i.author?.name,
+    assignee: i.assigned_to?.name ?? null,
+    parent: i.parent?.id ?? null,
+    dueDate: i.due_date ?? null,
+    updatedOn: i.updated_on,
+    lastComments: journals,
+    poo: linked
+      ? { stage: linked.lastMark ?? null, programmed: linked.programmed ? { at: new Date(linked.programmed.at).toISOString() } : null, deliverAt: linked.releaseAt ? new Date(linked.releaseAt).toISOString() : null }
+      : null,
+  };
+}
+
+/** Pendientes de hoy: lo asignado con fecha fin hoy o vencida, el trabajo del orden interno de hoy y las menciones nuevas. */
+async function pending() {
+  const now = Date.now();
+  const today = dateKey(now, week.timeZone);
+  const open = await redmine.assignedOpen();
+  const due = open
+    .filter((i) => i.due_date && i.due_date <= today)
+    .sort((a, b) => (a.due_date ?? "").localeCompare(b.due_date ?? ""))
+    .map((i) => ({ id: i.id, subject: i.subject, status: i.status.name, dueDate: i.due_date, overdue: (i.due_date ?? "") < today, parent: i.parent?.id ?? null }));
+  const plans = internalPlans();
+  const work = [...plans.values()]
+    .flatMap((p) =>
+      [...p.steps.entries()]
+        .filter(([, w]) => dateKey(w.start, week.timeZone) === today || (w.start <= now && w.end > now))
+        .map(([n, w]) => ({ issueId: p.issueId, step: n >= 100_000 ? null : n, start: new Date(w.start).toISOString(), end: new Date(w.end).toISOString() })),
+    )
+    .sort((a, b) => a.start.localeCompare(b.start));
+  const mentions = mentionState.items.filter((m) => m.status === "nueva").map((m) => ({ issueId: m.issueId, author: m.author, at: new Date(m.at).toISOString(), text: m.text.slice(0, 300) }));
+  return { today, dueOrOverdue: due, workToday: work, newMentions: mentions };
+}
+
+/** «Entrégalo a las 11» (02/12/2026, #39199): la entrega sale a esa hora; si ya espera la decisión, queda programada. */
+async function deliverAt(issueId: number, at: number | undefined): Promise<string> {
+  const id = String(issueId);
+  const linked = state.issues[id];
+  if (!linked?.taskId) throw new PlanError("no_encontrada", `No sigo la #${issueId}.`);
+  if (at === undefined) {
+    // Solo se suelta la espera que puso la hora de entrega, no un «A su hora» normal.
+    if (linked.releaseAt !== undefined && linked.hold?.mark === "PROGRAMADO" && linked.hold.until === linked.releaseAt) {
+      linked.hold = undefined;
+      // Vuelve a esperar su decisión de verdad: sin el «A su hora» que dejó la hora de entrega.
+      if (linked.decision?.kind === "cierre") linked.decision = undefined;
+      linked.lastMark = "CIERRE";
+    }
+    linked.releaseAt = undefined;
+    linked.releaseSetAt = undefined;
+    save();
+    return `#${issueId}: se quitó la hora de entrega; vuelve a esperar tu decisión.`;
+  }
+  // Solo con el cierre esperando su decisión: el propietario ya vio el comentario que va a salir.
+  if (!linked.closeAt || linked.review || !linked.approved || (linked.published && linked.published.at >= linked.closeAt))
+    throw new PlanError("datos", `#${issueId} aún no tiene su cierre listo: la hora de entrega se pone cuando Poo entregue el cierre y veas el comentario.`);
+  // Una respuesta no se sube a ningún lado: es un comentario a una hora (`programar`).
+  if ((linked.kind ?? "trabajo") !== "trabajo")
+    throw new PlanError("datos", `#${issueId} es una respuesta, no una entrega: para que salga a una hora usa \`poo_orden.py programar ${issueId} --a-las …\` con el texto que viste.`);
+  const now = Date.now();
+  if (at < now - 60_000) throw new PlanError("datos", `Esa hora ya pasó (${clock(at)}).`);
+  if (at > now + 31 * 86_400_000) throw new PlanError("datos", "La hora de entrega puede ser a lo más en 31 días.");
+  if (!planner) throw new PlanError("no_aplica", "Sin agenda no puedo dejar la entrega esperando una hora; usa Finalizar.");
+  const when = nextWorkStart(Math.max(at, now), office) ?? at;
+  // Una hora que ya es «ahora» no se programa: sería soltarla sin querer (y reportar un error encima).
+  if (when <= now + 60_000) throw new PlanError("datos", `Esa hora es ya (${clock(when)}): para entregarla ahora usa Finalizar.`);
+  const before = { releaseAt: linked.releaseAt, releaseSetAt: linked.releaseSetAt };
+  linked.releaseAt = when;
+  linked.releaseSetAt = now;
+  try {
+    await decide(id, linked, { decision: "programar" });
+  } catch (err) {
+    Object.assign(linked, before);
+    save();
+    throw err;
+  }
+  // Si no quedó esperando su hora, algo la soltó antes: se deshace y se dice, en vez de prometer una hora falsa.
+  if (!linked.hold || linked.hold.until !== when) {
+    Object.assign(linked, before);
+    save();
+    throw new PlanError("datos", `#${issueId}: no pude dejar la entrega esperando a ${clock(when)}; revisa su estado con \`poo_orden.py ver ${issueId}\`.`);
+  }
+  save();
+  const moved = when !== at ? ` (pediste ${clock(at)}, fuera de horario de Redmine)` : "";
+  const done = `#${issueId}: se entrega ${clock(when)}${moved}: Poo sube a dev y producción y sale el comentario de cierre que viste.`;
+  log(`Entrega programada → ${done}`);
+  void notifier.send(`🗓️ ${done}`);
+  return done;
+}
+
 /** Publica en Redmine los comentarios programados cuya hora llegó (solo en horario, revisado en cada uno). */
 async function publishProgrammed() {
   for (const [id, linked] of Object.entries(state.issues)) {
@@ -1773,6 +1961,9 @@ function serveAgenda() {
     },
     setComment: async (issueId, notes) => setComment(issueId, notes),
     program: (issueId, input) => programComment(issueId, input),
+    deliverAt: (issueId, at) => deliverAt(issueId, at),
+    readIssue: (issueId) => readIssue(issueId),
+    pending: () => pending(),
     reserve,
     // La cola que ve el propietario: el orden interno, con su horario; lo ligado en la agenda externa, como dato.
     queue: () => {
@@ -1803,6 +1994,8 @@ function serveAgenda() {
       const order = internalOrder();
       if (!order.includes(issueId)) throw new PlanError("no_encontrada", `#${issueId} no tiene un plan agendado.`);
       state.internalOrder = moveBefore(order, issueId, before);
+      // Un movimiento del propietario: las fechas en Redmine lo siguen también hacia atrás.
+      for (const id of state.internalOrder) if (state.issues[String(id)]) state.issues[String(id)]!.ownerMovedAt = Date.now();
       // La agenda externa, como referencia: se intenta recorrer; si no deja, se dice y ya.
       const external = await planner.prioritize(issueId, before).then(
         (placed) => (placed.notes.length ? `en la agenda externa: ${placed.notes.join("; ")}` : "la agenda externa también se recorrió"),
@@ -1896,7 +2089,7 @@ async function main() {
   }
   serveAgenda();
   log(`vigilando ${redmineUrl} cada ${pollSeconds} s; estado en ${stateFile}; agenda ${planner ? `de ${process.env.AGENDA_USUARIO}` : "sin configurar (las peticiones no pasarán a «En curso» solas)"}`);
-  log(`subtareas: se sueltan en Redmine por «${stepRelease}» y ${stepStatuses ? `avanzan de estado con una línea de motivo (terminan en «${stepDoneStatus}»)` : "no cambian de estado (Redmine pide un comentario para eso)"}; bloques ${tiedBlocks ? "ligados a la petición (no se recorren)" : "libres con enlace (se pueden recorrer)"}; menciones ${mentionsOn ? `cada ${mentionEveryMs / 1000} s` : "apagadas"}; avisos por Discord ${notifier.ready ? "listos" : "sin canal"}`);
+  log(`subtareas: se sueltan en Redmine por «${stepRelease}» y ${stepStatuses ? `pasan a «${stepDoneStatus}» solo con el comentario que aprobaste en el plan para cada una` : "no cambian de estado"}; las juntas no se crean; bloques ${tiedBlocks ? "ligados a la petición (no se recorren)" : "libres con enlace (se pueden recorrer)"}; menciones ${mentionsOn ? `cada ${mentionEveryMs / 1000} s` : "apagadas"}; avisos por Discord ${notifier.ready ? "listos" : "sin canal"}`);
   let lastBeat = 0;
   for (;;) {
     try {

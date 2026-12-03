@@ -12,6 +12,14 @@ sus reglas: nada sale a Redmine fuera de lunes a viernes 9:00–18:00 y el orden
       python3 ~/poo-redmine/bin/poo_orden.py programar 39194 --a-las "mañana 10:00" --notas-archivo respuesta.md
   cancelar   el comentario programado
       python3 ~/poo-redmine/bin/poo_orden.py cancelar 39194
+  entregar   la entrega (dev, producción y el comentario de cierre que ya vio) a hora fija: «Publícalo a las 11»
+      python3 ~/poo-redmine/bin/poo_orden.py entregar 39199 --a-las "hoy 11:00"
+  ver        una petición en llano, directo de Redmine: estado, asignado, fechas, últimos comentarios y a quién mencionan
+      python3 ~/poo-redmine/bin/poo_orden.py ver 39172
+  pendientes lo asignado con fecha hoy o vencida, el trabajo de hoy y las menciones nuevas
+      python3 ~/poo-redmine/bin/poo_orden.py pendientes
+  menciones  las menciones nuevas
+      python3 ~/poo-redmine/bin/poo_orden.py menciones
   priorizar  una petición antes de otra en la cola (el resto se recorre)
       python3 ~/poo-redmine/bin/poo_orden.py priorizar 39193 --antes 39137
   reservar   tiempo con una frase (sin --crear solo muestra lo que entendió)
@@ -73,12 +81,13 @@ def when(text):
         sys.exit(f"No entiendo la hora «{text}». Usa «mañana 10:00», «hoy 16:30» o «AAAA-MM-DD HH:MM».")
 
 
-def call(path, body):
+def call(path, body=None):
+    """POST con cuerpo; GET si `body` es None."""
     token = open(os.path.join(CONFIG, "http-token"), encoding="utf-8").read().strip()
     req = urllib.request.Request(
         f"http://127.0.0.1:{port()}{path}",
-        method="POST",
-        data=json.dumps(body).encode(),
+        method="GET" if body is None else "POST",
+        data=None if body is None else json.dumps(body).encode(),
         headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
     )
     try:
@@ -105,6 +114,15 @@ def main():
     q = sub.add_parser("priorizar", help="Una petición antes de otra en la cola")
     q.add_argument("issue", type=int)
     q.add_argument("--antes", type=int, required=True)
+    e = sub.add_parser("entregar", help="La entrega a hora fija (cuando el cierre ya está listo)")
+    e.add_argument("issue", type=int)
+    eg = e.add_mutually_exclusive_group(required=True)
+    eg.add_argument("--a-las")
+    eg.add_argument("--cancelar", action="store_true", help="Quita la hora de entrega")
+    v = sub.add_parser("ver", help="Una petición en llano, directo de Redmine")
+    v.add_argument("issue", type=int)
+    sub.add_parser("pendientes", help="Pendientes de hoy")
+    sub.add_parser("menciones", help="Menciones nuevas")
     r = sub.add_parser("reservar", help="Reservar tiempo con una frase")
     r.add_argument("frase")
     r.add_argument("--crear", action="store_true", help="Sin esto solo muestra lo que entendió")
@@ -118,6 +136,15 @@ def main():
         print("RESULTADO:", call(f"/agenda/issues/{a.issue}/programar", {"cancelar": True})["done"])
     elif a.orden == "priorizar":
         print("RESULTADO:", call(f"/agenda/issues/{a.issue}/priorizar", {"antes": a.antes})["done"])
+    elif a.orden == "entregar":
+        body = {"cancelar": True} if a.cancelar else {"a_las": when(a.a_las)}
+        print("RESULTADO:", call(f"/agenda/issues/{a.issue}/entregar", body)["done"])
+    elif a.orden == "ver":
+        print(json.dumps(call(f"/agenda/redmine/{a.issue}"), ensure_ascii=False, indent=1))
+    elif a.orden == "pendientes":
+        print(json.dumps(call("/agenda/pendientes"), ensure_ascii=False, indent=1))
+    elif a.orden == "menciones":
+        print(json.dumps(call("/agenda/menciones")["mentions"], ensure_ascii=False, indent=1))
     else:
         print("RESULTADO:", json.dumps(call("/agenda/reservar", {"text": a.frase, "crear": a.crear}), ensure_ascii=False))
 
